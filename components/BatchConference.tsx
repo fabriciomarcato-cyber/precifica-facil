@@ -35,6 +35,7 @@ import {
   FileText,
   FileUp,
   Layers,
+  PackageCheck,
   PackageX,
   Search,
   Sliders,
@@ -118,6 +119,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
 
   // Filtros, ordenação e paginação
   const [auditFilter, setAuditFilter] = useState<AuditFilter>('all');
+  const [onlyInStock, setOnlyInStock] = useState<boolean>(false);
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [sortField, setSortField] = useState<SortField>('none');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
@@ -313,6 +315,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     setManualCostOverrides({});
     setCostBuffers({});
     setAuditFilter('all');
+    setOnlyInStock(false);
     setCurrentPage(1);
   };
 
@@ -364,23 +367,31 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     });
   }, [mergedItems, manualCostOverrides, settings, auditParams]);
 
-  // KPIs de auditoria
+  // KPIs de auditoria (considera filtro de estoque quando ativo)
   const kpiStats = useMemo(() => {
-    const total = auditedItems.length;
-    const emPromocao = auditedItems.filter((i) => i.emPromocao).length;
-    const semCustoBling = auditedItems.filter((i) => i.statusCruzamento === 'SEM_CUSTO_BLING').length;
-    const prejuizo = auditedItems.filter((i) => i.statusMargem === 'prejuizo').length;
-    const alerta = auditedItems.filter((i) => i.statusMargem === 'alerta').length;
-    const saudavel = auditedItems.filter((i) => i.statusMargem === 'saudavel').length;
+    const emEstoque = auditedItems.filter((i) => i.estoqueFisico > 0).length;
+    const scoped = onlyInStock
+      ? auditedItems.filter((i) => i.estoqueFisico > 0)
+      : auditedItems;
+    const total = scoped.length;
+    const emPromocao = scoped.filter((i) => i.emPromocao).length;
+    const semCustoBling = scoped.filter((i) => i.statusCruzamento === 'SEM_CUSTO_BLING').length;
+    const prejuizo = scoped.filter((i) => i.statusMargem === 'prejuizo').length;
+    const alerta = scoped.filter((i) => i.statusMargem === 'alerta').length;
+    const saudavel = scoped.filter((i) => i.statusMargem === 'saudavel').length;
     const margemMedia =
-      total > 0 ? auditedItems.reduce((acc, it) => acc + it.margemRealPercent, 0) / total : 0;
+      total > 0 ? scoped.reduce((acc, it) => acc + it.margemRealPercent, 0) / total : 0;
 
-    return { total, emPromocao, semCustoBling, prejuizo, alerta, saudavel, margemMedia };
-  }, [auditedItems]);
+    return { total, emEstoque, emPromocao, semCustoBling, prejuizo, alerta, saudavel, margemMedia };
+  }, [auditedItems, onlyInStock]);
 
   // Filtragem e ordenação
   const filteredAndSortedItems = useMemo(() => {
     let list = [...auditedItems];
+
+    if (onlyInStock) {
+      list = list.filter((i) => i.estoqueFisico > 0);
+    }
 
     if (auditFilter === 'sem_custo') {
       list = list.filter((i) => i.statusCruzamento === 'SEM_CUSTO_BLING');
@@ -417,7 +428,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     }
 
     return list;
-  }, [auditedItems, auditFilter, searchTerm, sortField, sortDirection]);
+  }, [auditedItems, onlyInStock, auditFilter, searchTerm, sortField, sortDirection]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAndSortedItems.length / pageSize));
   const paginatedItems = useMemo(() => {
@@ -630,6 +641,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     setManualCostOverrides({});
     setCostBuffers({});
     setAuditFilter('all');
+    setOnlyInStock(false);
     setCurrentPage(1);
   };
 
@@ -1101,9 +1113,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                   auditFilter === 'all' ? 'text-slate-300' : 'text-slate-500'
                 }`}
               >
-                Anúncios Lidos
+                {onlyInStock ? 'Em Estoque' : 'Anúncios Lidos'}
               </span>
-              <p className="text-2xl font-bold mt-1 tabular-nums">{mergeSummary.totalAnuncios}</p>
+              <p className="text-2xl font-bold mt-1 tabular-nums">{kpiStats.total}</p>
             </button>
 
             <button
@@ -1209,18 +1221,47 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
 
           {/* Barra de Busca, Paginação e Exportação */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative flex-1 min-w-[230px]">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => {
-                  setSearchTerm(e.target.value);
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+              <div className="relative flex-1 min-w-[210px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  placeholder="Buscar por SKU ou nome do produto..."
+                  className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              <button
+                type="button"
+                aria-pressed={onlyInStock}
+                onClick={() => {
+                  setOnlyInStock((prev) => !prev);
                   setCurrentPage(1);
                 }}
-                placeholder="Buscar por SKU ou nome do produto..."
-                className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-              />
+                className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                  onlyInStock
+                    ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm hover:bg-emerald-700'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+                title="Exibir apenas produtos com estoque físico maior que zero"
+              >
+                <PackageCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>Somente em estoque</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                    onlyInStock
+                      ? 'bg-emerald-800/60 text-white'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {kpiStats.emEstoque}
+                </span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
