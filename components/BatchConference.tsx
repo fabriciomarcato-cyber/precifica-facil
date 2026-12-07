@@ -491,7 +491,6 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       'Lucro Bruto (R$)': it.lucroBruto,
       'Margem Real (%)': it.margemRealPercent,
       'Preço Sugerido Meta (R$)': it.precoSugerido,
-      'Ponto de Equilíbrio (R$)': it.pontoEquilibrio,
       'Status Margem':
         it.statusMargem === 'saudavel'
           ? 'Saudável'
@@ -534,7 +533,6 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       Lucro_Bruto: it.lucroBruto,
       Margem_Real_Pct: it.margemRealPercent,
       Preco_Sugerido: it.precoSugerido,
-      Ponto_Equilibrio: it.pontoEquilibrio,
       Status_Margem: it.statusMargem,
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
@@ -1366,7 +1364,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                         Margem Real <ArrowUpDown className="w-3 h-3" />
                       </span>
                     </th>
-                    <th className="py-3 px-3 text-right">Sugerido / Piso</th>
+                    <th className="py-3 px-3 text-right">Preço Sugerido</th>
                     <th className="py-3 px-3 text-center">Status</th>
                     <th className="py-3 pl-2 pr-4 w-10 text-right">
                       <span className="sr-only">Detalhes</span>
@@ -1517,13 +1515,10 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                             </span>
                           </td>
 
-                          {/* Sugerido / Ponto de Equilíbrio */}
+                          {/* Preço Sugerido */}
                           <td className="py-3 px-3 text-right align-middle whitespace-nowrap tabular-nums">
                             <div className="text-xs font-semibold text-slate-900">
                               {item.precoSugerido > 0 ? formatCurrency(item.precoSugerido) : '---'}
-                            </div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              Piso: {item.pontoEquilibrio > 0 ? formatCurrency(item.pontoEquilibrio) : '---'}
                             </div>
                           </td>
 
@@ -1578,7 +1573,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                         {isExpanded && (
                           <tr className="bg-slate-50/90">
                             <td colSpan={11} className="px-4 py-3.5 border-t border-slate-100">
-                              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4 text-xs tabular-nums">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs tabular-nums">
                                 <div>
                                   <span className="block text-[11px] text-slate-500">
                                     Status do Cruzamento
@@ -1612,16 +1607,6 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                                   </span>
                                   <span className="font-semibold text-slate-900 mt-0.5 block">
                                     {item.estoqueFisico} un.
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[11px] text-slate-500">
-                                    Ponto de Equilíbrio (0%)
-                                  </span>
-                                  <span className="font-semibold text-slate-900 mt-0.5 block">
-                                    {item.pontoEquilibrio > 0
-                                      ? formatCurrency(item.pontoEquilibrio)
-                                      : '---'}
                                   </span>
                                 </div>
                                 <div>
