@@ -12,6 +12,7 @@ import { AlertTriangle, Scale, Calculator, TrendingUp, CornerDownLeft, Check } f
 
 import ResultsComparisonTable from './ResultsComparisonTable';
 import BatchConference from './BatchConference';
+import VolumetricWeightCalculator from './VolumetricWeightCalculator';
 
 interface CalculatorSectionProps {
   settings: AppSettings;
@@ -347,6 +348,12 @@ export default function CalculatorSection({ settings, setSettings }: CalculatorS
 
   return (
     <>
+      <VolumetricWeightCalculator
+        onApplyWeight={(weightKg) => {
+          setMlWeightInput(String(weightKg).replace('.', ','));
+        }}
+      />
+
       <Card 
         title="Cálculo de Preço de Venda"
         subtitle="Informe o custo do produto e veja o preço de venda ideal em cada canal."
