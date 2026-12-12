@@ -4,6 +4,7 @@ import {
   calculateMercadoLivrePrice,
   calculateShopeePrice,
   calculateTikTokShopPrice,
+  getTikTokShopFeeComponents,
   parseNumber,
   parseWeight,
   simulateMargin,
@@ -46,6 +47,8 @@ export interface AutoPriceAuditedItem extends AutoPriceRawItem {
   floorPrice: number;
   currentCommissionValue: number;
   currentCommissionPercent: number;
+  currentBaseCommissionPercent?: number;
+  currentAffiliateCommissionPercent?: number;
   currentFixedFee: number;
   currentTaxValue: number;
   currentTaxPercent: number;
@@ -135,7 +138,8 @@ export function auditAutoPriceItem(
   item: AutoPriceRawItem,
   settings: AppSettings,
   divergenceTolerancePercent: number = 5,
-  channelMinMarginOverrides?: Partial<Record<AutoPriceChannel, number>>
+  channelMinMarginOverrides?: Partial<Record<AutoPriceChannel, number>>,
+  tiktokAffiliateOverride?: number
 ): AutoPriceAuditedItem {
   const cost = Math.max(0, item.cost);
   const currentPrice = Math.max(0, item.currentPrice);
@@ -179,6 +183,10 @@ export function auditAutoPriceItem(
       ...settings.tiktok,
       contributionMargin:
         item.channel === 'tiktok' ? targetMargin : settings.tiktok.contributionMargin,
+      affiliateCommission:
+        tiktokAffiliateOverride !== undefined
+          ? Math.max(0, tiktokAffiliateOverride)
+          : settings.tiktok.affiliateCommission || 0,
     },
   };
 
@@ -270,6 +278,14 @@ export function auditAutoPriceItem(
       ? round2(((validIdealPrice - currentPrice) / currentPrice) * 100)
       : 0;
 
+  const tiktokBreakdown =
+    item.channel === 'tiktok'
+      ? getTikTokShopFeeComponents(
+          currentPrice,
+          effectiveSettings.tiktok.affiliateCommission || 0
+        )
+      : null;
+
   return {
     ...item,
     cost: round2(cost),
@@ -280,6 +296,12 @@ export function auditAutoPriceItem(
     floorPrice: validFloorPrice,
     currentCommissionValue: round2(currentCommissionValue),
     currentCommissionPercent: round2(currentCommissionPercent),
+    currentBaseCommissionPercent: tiktokBreakdown
+      ? round2(tiktokBreakdown.baseCommissionPercent * 100)
+      : undefined,
+    currentAffiliateCommissionPercent: tiktokBreakdown
+      ? round2(effectiveSettings.tiktok.affiliateCommission || 0)
+      : undefined,
     currentFixedFee: round2(currentFixedFee),
     currentTaxValue: round2(currentTaxValue),
     currentTaxPercent: round2(currentTaxPercent),

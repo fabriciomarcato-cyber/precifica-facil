@@ -4,6 +4,7 @@ import {
   calculateMercadoLivrePrice,
   calculateShopeePrice,
   calculateTikTokShopPrice,
+  getTikTokShopFeeComponents,
   simulateMargin,
 } from './calculator';
 
@@ -74,6 +75,10 @@ export interface AuditedBatchItem extends MergedMarketplaceItem {
   tipoAnuncioAplicado?: MLListingType;
   comissaoPercent: number;
   comissaoValor: number;
+  comissaoBasePercent?: number;
+  comissaoBaseValor?: number;
+  comissaoAfiliadoPercent?: number;
+  comissaoAfiliadoValor?: number;
   freteTaxaValor: number;
   impostoPercent: number;
   impostoValor: number;
@@ -205,12 +210,20 @@ export function parseStrictPriceValue(value: unknown): number | null {
     str = str.slice(1).trim();
   }
 
-  str = str.replace(/^(?:R\$|BRL)\s*/i, '').trim();
+  str = str
+    .replace(/^(?:R\$|BRL)\s*/i, '')
+    .replace(/\s*(?:R\$|BRL)$/i, '')
+    .trim();
   if (!str) return null;
 
   if (str.startsWith('-')) {
     isNegative = true;
     str = str.slice(1).trim();
+  }
+
+  // Remove espaço separador de milhar (ex.: "1 299,90") somente quando formato válido
+  if (/^\d{1,3}(?:\s\d{3})+(?:[.,]\d+)?$/.test(str)) {
+    str = str.replace(/\s+/g, '');
   }
 
   if (!/^[\d.,]+$/.test(str) || !/\d/.test(str) || /^[.,]+$/.test(str)) {
@@ -281,12 +294,44 @@ function parsePercentCell(value: unknown): number | undefined {
   return num;
 }
 
+function extractFullSheetRows(ws: XLSX.WorkSheet | undefined): any[][] {
+  if (!ws) return [];
+  const currentRef = ws['!ref'];
+  let maxRow = -1;
+  let maxCol = -1;
+  let minRow = Number.MAX_SAFE_INTEGER;
+  let minCol = Number.MAX_SAFE_INTEGER;
+
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith('!')) continue;
+    if (!/^[A-Z]{1,3}\d+$/.test(key)) continue;
+    const decoded = XLSX.utils.decode_cell(key);
+    if (decoded.r < minRow) minRow = decoded.r;
+    if (decoded.c < minCol) minCol = decoded.c;
+    if (decoded.r > maxRow) maxRow = decoded.r;
+    if (decoded.c > maxCol) maxCol = decoded.c;
+  }
+
+  if (maxRow >= 0 && maxCol >= 0) {
+    const existingRange = currentRef ? XLSX.utils.decode_range(currentRef) : null;
+    const startR = existingRange ? Math.min(minRow, existingRange.s.r) : minRow;
+    const startC = existingRange ? Math.min(minCol, existingRange.s.c) : minCol;
+    const endR = existingRange ? Math.max(maxRow, existingRange.e.r) : maxRow;
+    const endC = existingRange ? Math.max(maxCol, existingRange.e.c) : maxCol;
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: Math.max(0, startR), c: Math.max(0, startC) },
+      e: { r: endR, c: endC },
+    });
+  }
+
+  const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+  return Array.isArray(rows) ? rows : [];
+}
+
 function extractSheetRows(workbook: XLSX.WorkBook): any[][] {
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
-  const ws = workbook.Sheets[firstSheetName];
-  const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-  return Array.isArray(rows) ? rows : [];
+  return extractFullSheetRows(workbook.Sheets[firstSheetName]);
 }
 
 /**
@@ -1062,178 +1107,246 @@ export function parseTikTokShopWorkbook(workbook: XLSX.WorkBook): {
   rows: TikTokShopSheetRow[];
   errors: string[];
 } {
-  const parsed: TikTokShopSheetRow[] = [];
   const errors: string[] = [];
 
   if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
-    return { rows: parsed, errors: ['A planilha do TikTok Shop está vazia.'] };
+    return { rows: [], errors: ['A planilha do TikTok Shop está vazia.'] };
   }
 
-  let bestSheetRows: any[][] = [];
-  let headerRowIndex = -1;
-  let bestScore = 0;
-  let cols = { sku: -1, nome: -1, preco: -1 };
+  const getSkuHeaderScore = (cell: string): number => {
+    if (!cell) return 0;
+    if (cell === 'sku do vendedor' || cell === 'seller sku') return 12;
+    if (cell.includes('sku do vendedor') || cell.includes('seller sku')) return 10;
+    if (cell === 'sku') return 5;
+    return 0;
+  };
+
+  const getPriceHeaderScore = (cell: string): number => {
+    if (!cell) return 0;
+    if (cell === 'preco de varejo (moeda local)' || cell === 'retail price (local currency)') {
+      return 12;
+    }
+    if (cell.includes('preco de varejo') || cell.includes('retail price')) return 10;
+    if (cell === 'preco' || cell === 'price') return 6;
+    if (
+      cell.includes('preco') &&
+      !cell.includes('custo') &&
+      !cell.includes('promoc') &&
+      !cell.includes('minimo') &&
+      !cell.includes('maximo') &&
+      cell.length <= 45
+    ) {
+      return 4;
+    }
+    return 0;
+  };
+
+  const getNameHeaderScore = (cell: string): number => {
+    if (!cell) return 0;
+    if (cell === 'nome do produto' || cell === 'product name') return 8;
+    if (cell.includes('nome do produto') || cell.includes('product name')) return 6;
+    if (cell === 'titulo' || cell === 'title') return 3;
+    return 0;
+  };
+
+  const extractRowsFromCandidate = (
+    rawRows: any[][],
+    headerRowIndex: number,
+    cols: { sku: number; nome: number; preco: number }
+  ): TikTokShopSheetRow[] => {
+    const rows: TikTokShopSheetRow[] = [];
+
+    for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
+      const row = rawRows[r];
+      if (!Array.isArray(row) || row.length === 0) continue;
+
+      // Ignora linhas de instrução/aviso (ex.: linhas 4 e 5) onde o preço não seja número válido
+      const precoVarejo = parseStrictPriceValue(row[cols.preco]);
+      if (precoVarejo === null || precoVarejo <= 0) continue;
+
+      // Ignora linhas onde o SKU esteja vazio ou contenha texto de instrução
+      const skuOriginal = String(row[cols.sku] ?? '').trim();
+      const skuHeaderLike = normalizeHeaderText(skuOriginal);
+      if (
+        !skuOriginal ||
+        skuHeaderLike === 'opcional' ||
+        skuHeaderLike === 'obrigatorio' ||
+        skuHeaderLike === 'nao editavel' ||
+        skuHeaderLike.startsWith('et_title_') ||
+        skuHeaderLike.startsWith('ps_') ||
+        skuHeaderLike.startsWith('insira ')
+      ) {
+        continue;
+      }
+
+      const skuNormalizado = normalizeSkuKey(skuOriginal);
+      if (!skuNormalizado) continue;
+
+      const rawNome = cols.nome !== -1 ? String(row[cols.nome] ?? '').trim() : '';
+      const nomeNorm = normalizeHeaderText(rawNome);
+      const nomeProduto =
+        nomeNorm === 'obrigatorio' || nomeNorm === 'opcional' || nomeNorm === 'nao editavel'
+          ? ''
+          : rawNome;
+
+      rows.push({
+        skuNormalizado,
+        skuOriginal,
+        nomeProduto,
+        precoVarejo,
+      });
+    }
+
+    return rows;
+  };
+
+  interface TikTokCandidate {
+    sheetName: string;
+    headerRowIndex: number;
+    cols: { sku: number; nome: number; preco: number };
+    headerScore: number;
+    rows: TikTokShopSheetRow[];
+    totalSheetRows: number;
+    skuHeaderLabel: string;
+    priceHeaderLabel: string;
+    sampleRejectedCell?: string;
+  }
+
   let hasAnyRow = false;
-
-  const isTikTokSkuHeader = (cell: string) =>
-    cell === 'sku do vendedor' ||
-    cell.includes('sku do vendedor') ||
-    cell === 'seller sku' ||
-    cell.includes('seller sku') ||
-    cell === 'sku';
-
-  const isTikTokPriceHeader = (cell: string) =>
-    cell === 'preco de varejo (moeda local)' ||
-    cell.includes('preco de varejo') ||
-    cell.includes('retail price') ||
-    cell === 'preco' ||
-    (cell.includes('preco') && !cell.includes('custo') && !cell.includes('promoc') && cell.length <= 45);
-
-  const isTikTokNameHeader = (cell: string) =>
-    cell === 'nome do produto' ||
-    cell.includes('nome do produto') ||
-    cell === 'product name' ||
-    cell === 'titulo';
+  const candidates: TikTokCandidate[] = [];
 
   for (const sheetName of workbook.SheetNames) {
     const ws = workbook.Sheets[sheetName];
     if (!ws) continue;
-    const rawRows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const rawRows = extractFullSheetRows(ws);
     if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
     hasAnyRow = true;
 
-    for (let r = 0; r < Math.min(20, rawRows.length); r++) {
+    for (let r = 0; r < Math.min(40, rawRows.length); r++) {
       const row = rawRows[r];
       if (!Array.isArray(row) || row.every((c) => !normalizeHeaderText(c))) continue;
 
-      // Ignora apenas linhas puramente de metadados técnicos ou instruções (sem cabeçalhos de preço/SKU)
       const nonEmptyCells = row.map((c) => normalizeHeaderText(c)).filter(Boolean);
+      const hasExplicitTikTokHeader = nonEmptyCells.some(
+        (c) =>
+          c.includes('sku do vendedor') ||
+          c.includes('seller sku') ||
+          c.includes('preco de varejo') ||
+          c.includes('retail price')
+      );
+
+      // Ignora linhas puramente de metadados técnicos ou instruções (exceto se contiver cabeçalho explícito)
       const isInstructionRow =
-        nonEmptyCells.some(
-          (c) =>
-            c.startsWith('insira ') ||
-            c === 'obrigatorio' ||
-            c === 'nao editavel'
-        ) || nonEmptyCells.filter((c) => c.startsWith('et_title_') || c.startsWith('ps_')).length >= 2;
+        !hasExplicitTikTokHeader &&
+        (nonEmptyCells.some(
+          (c) => c.startsWith('insira ') || c === 'obrigatorio' || c === 'nao editavel'
+        ) ||
+          nonEmptyCells.filter((c) => c.startsWith('et_title_') || c.startsWith('ps_')).length >= 2);
       if (isInstructionRow) continue;
 
-      let skuIdx = -1;
-      let nomeIdx = -1;
-      let precoIdx = -1;
-      let score = 0;
-
-      // Prioriza o layout bruto oficial do TikTok Shop:
-      // Coluna C (2) = Nome do produto | Coluna F (5) = Preço de varejo (moeda local) | Coluna G (6) = SKU do vendedor
-      if (row.length >= 7) {
-        const colCCell = normalizeHeaderText(row[2]);
-        const colFCell = normalizeHeaderText(row[5]);
-        const colGCell = normalizeHeaderText(row[6]);
-
-        if (colCCell && isTikTokNameHeader(colCCell)) {
-          nomeIdx = 2;
-          score += 5;
-        }
-        if (colFCell && isTikTokPriceHeader(colFCell)) {
-          precoIdx = 5;
-          score += colFCell.includes('preco de varejo') ? 8 : 6;
-        }
-        if (colGCell && isTikTokSkuHeader(colGCell)) {
-          skuIdx = 6;
-          score += colGCell.includes('sku do vendedor') ? 8 : 6;
-        }
-      }
+      let bestSku = { idx: -1, score: 0, label: '' };
+      let bestPrice = { idx: -1, score: 0, label: '' };
+      let bestName = { idx: -1, score: 0 };
 
       for (let c = 0; c < row.length; c++) {
         const cell = normalizeHeaderText(row[c]);
         if (!cell) continue;
 
-        if (skuIdx === -1 && isTikTokSkuHeader(cell)) {
-          skuIdx = c;
-          score += cell.includes('sku do vendedor') ? 5 : 3;
-        } else if (nomeIdx === -1 && isTikTokNameHeader(cell)) {
-          nomeIdx = c;
-          score += cell === 'nome do produto' ? 4 : 2;
-        } else if (precoIdx === -1 && isTikTokPriceHeader(cell)) {
-          precoIdx = c;
-          score += cell.includes('preco de varejo') ? 5 : 3;
+        const skuScore = getSkuHeaderScore(cell) + (c === 6 ? 2 : 0);
+        if (getSkuHeaderScore(cell) > 0 && skuScore > bestSku.score) {
+          bestSku = { idx: c, score: skuScore, label: String(row[c] ?? '').trim() };
+        }
+
+        const priceScore = getPriceHeaderScore(cell) + (c === 5 ? 2 : 0);
+        if (getPriceHeaderScore(cell) > 0 && priceScore > bestPrice.score) {
+          bestPrice = { idx: c, score: priceScore, label: String(row[c] ?? '').trim() };
+        }
+
+        const nameScore = getNameHeaderScore(cell) + (c === 2 ? 2 : 0);
+        if (getNameHeaderScore(cell) > 0 && nameScore > bestName.score) {
+          bestName = { idx: c, score: nameScore };
         }
       }
 
-      // Bônus para o cabeçalho oficial do TikTok Shop na linha 3 (índice 2)
-      if (r === 2 && skuIdx === 6 && precoIdx === 5) {
-        score += 5;
-      }
+      if (bestSku.idx !== -1 && bestPrice.idx !== -1 && bestSku.idx !== bestPrice.idx) {
+        let headerScore = bestSku.score + bestPrice.score + bestName.score;
+        if (r === 2 && bestSku.idx === 6 && bestPrice.idx === 5) {
+          headerScore += 6;
+        }
+        const cols = { sku: bestSku.idx, nome: bestName.idx, preco: bestPrice.idx };
+        const extracted = extractRowsFromCandidate(rawRows, r, cols);
 
-      if (skuIdx !== -1 && precoIdx !== -1 && score > bestScore) {
-        bestScore = score;
-        bestSheetRows = rawRows;
-        headerRowIndex = r;
-        cols = { sku: skuIdx, nome: nomeIdx, preco: precoIdx };
+        let sampleRejectedCell: string | undefined;
+        if (extracted.length === 0) {
+          for (let sr = r + 1; sr < Math.min(rawRows.length, r + 15); sr++) {
+            const sampleRow = rawRows[sr];
+            if (!Array.isArray(sampleRow)) continue;
+            const pVal = String(sampleRow[cols.preco] ?? '').trim();
+            const sVal = String(sampleRow[cols.sku] ?? '').trim();
+            const pNorm = normalizeHeaderText(pVal);
+            if (
+              (pVal || sVal) &&
+              pNorm !== 'obrigatorio' &&
+              pNorm !== 'nao editavel' &&
+              pNorm !== 'opcional' &&
+              !pNorm.startsWith('insira ')
+            ) {
+              sampleRejectedCell = `linha ${sr + 1}: Preço="${pVal || '(vazio)'}", SKU="${
+                sVal || '(vazio)'
+              }"`;
+              break;
+            }
+          }
+        }
+
+        candidates.push({
+          sheetName,
+          headerRowIndex: r,
+          cols,
+          headerScore,
+          rows: extracted,
+          totalSheetRows: rawRows.length,
+          skuHeaderLabel: bestSku.label,
+          priceHeaderLabel: bestPrice.label,
+          sampleRejectedCell,
+        });
       }
     }
-
-    if (headerRowIndex !== -1) break;
   }
 
   if (!hasAnyRow) {
-    return { rows: parsed, errors: ['A planilha do TikTok Shop está vazia.'] };
+    return { rows: [], errors: ['A planilha do TikTok Shop está vazia.'] };
   }
 
-  if (headerRowIndex === -1 || cols.sku === -1 || cols.preco === -1) {
+  if (candidates.length === 0) {
     return {
-      rows: parsed,
+      rows: [],
       errors: [
         'Cabeçalho do TikTok Shop não reconhecido. Esperado na linha 3: "Nome do produto" (Coluna C), "Preço de varejo (moeda local)" (Coluna F) e "SKU do vendedor" (Coluna G).',
       ],
     };
   }
 
-  for (let r = headerRowIndex + 1; r < bestSheetRows.length; r++) {
-    const row = bestSheetRows[r];
-    if (!Array.isArray(row) || row.length === 0) continue;
+  // Prioriza o candidato que realmente possui anúncios válidos (evitando abas de Instruções/Guia)
+  candidates.sort((a, b) => {
+    const aHasRows = a.rows.length > 0 ? 1 : 0;
+    const bHasRows = b.rows.length > 0 ? 1 : 0;
+    if (aHasRows !== bHasRows) return bHasRows - aHasRows;
+    if (a.rows.length !== b.rows.length) return b.rows.length - a.rows.length;
+    return b.headerScore - a.headerScore;
+  });
 
-    // Ignora linhas de instrução/aviso (ex.: linhas 4 e 5) onde o preço não seja número válido
-    const precoVarejo = parseStrictPriceValue(row[cols.preco]);
-    if (precoVarejo === null || precoVarejo <= 0) continue;
-
-    // Ignora linhas onde o SKU esteja vazio ou contenha texto de instrução
-    const skuOriginal = String(row[cols.sku] ?? '').trim();
-    const skuHeaderLike = normalizeHeaderText(skuOriginal);
-    if (
-      !skuOriginal ||
-      skuHeaderLike === 'opcional' ||
-      skuHeaderLike === 'obrigatorio' ||
-      skuHeaderLike === 'nao editavel' ||
-      skuHeaderLike.startsWith('et_title_') ||
-      skuHeaderLike.startsWith('ps_') ||
-      skuHeaderLike.startsWith('insira ')
-    ) {
-      continue;
-    }
-
-    const skuNormalizado = normalizeSkuKey(skuOriginal);
-    if (!skuNormalizado) continue;
-
-    const rawNome = cols.nome !== -1 ? String(row[cols.nome] ?? '').trim() : '';
-    const nomeNorm = normalizeHeaderText(rawNome);
-    const nomeProduto =
-      nomeNorm === 'obrigatorio' || nomeNorm === 'opcional' || nomeNorm === 'nao editavel'
-        ? ''
-        : rawNome;
-
-    parsed.push({
-      skuNormalizado,
-      skuOriginal,
-      nomeProduto,
-      precoVarejo,
-    });
+  const best = candidates[0];
+  if (best.rows.length === 0) {
+    const sampleHint = best.sampleRejectedCell ? ` | Exemplo lido (${best.sampleRejectedCell})` : '';
+    errors.push(
+      `Nenhum anúncio válido foi encontrado na planilha do TikTok Shop (aba "${best.sheetName}", ${best.totalSheetRows} linhas lidas, cabeçalho linha ${
+        best.headerRowIndex + 1
+      }, colunas "${best.priceHeaderLabel}" e "${best.skuHeaderLabel}"${sampleHint}).`
+    );
   }
 
-  if (parsed.length === 0) {
-    errors.push('Nenhum anúncio válido foi encontrado na planilha do TikTok Shop.');
-  }
-
-  return { rows: parsed, errors };
+  return { rows: best.rows, errors };
 }
 
 /**
@@ -1382,10 +1495,14 @@ export function auditMergedItem(
   baseSettings: AppSettings,
   params: AuditBatchParams
 ): AuditedBatchItem {
-  const affiliateCommission =
+  const rawAffiliateCommission =
     params.tiktokAffiliateCommission !== undefined
       ? params.tiktokAffiliateCommission
       : (baseSettings.tiktok.affiliateCommission || 0);
+  const affiliateCommission = Math.max(
+    0,
+    Number.isFinite(rawAffiliateCommission) ? rawAffiliateCommission : 0
+  );
 
   const effectiveSettings: AppSettings = {
     ...baseSettings,
@@ -1467,6 +1584,7 @@ export function auditMergedItem(
   }
 
   if (item.channel === 'tiktok') {
+    const tiktokFees = getTikTokShopFeeComponents(price, affiliateCommission);
     const sim = simulateMargin(cost, price, weightForCalc, effectiveSettings).find(
       (r) => r.platform === Platform.TIKTOK_SHOP
     );
@@ -1476,9 +1594,14 @@ export function auditMergedItem(
     const floorResult =
       cost > 0 ? calculateTikTokShopPrice(cost, zeroMarginSettings, affiliateCommission) : null;
 
-    const comissaoPercent = sim?.commissionPercent ?? 0;
-    const comissaoValor = sim?.commission ?? 0;
-    const freteTaxaValor = sim?.fixedFee ?? 0;
+    const comissaoBasePercent = tiktokFees.baseCommissionPercent * 100;
+    const comissaoAfiliadoPercent = affiliateCommission;
+    const comissaoBaseValor = price * tiktokFees.baseCommissionPercent;
+    const comissaoAfiliadoValor = price * tiktokFees.affiliateCommissionPercentDecimal;
+
+    const comissaoPercent = sim?.commissionPercent ?? tiktokFees.totalCommissionPercent * 100;
+    const comissaoValor = sim?.commission ?? price * tiktokFees.totalCommissionPercent;
+    const freteTaxaValor = sim?.fixedFee ?? tiktokFees.fixedFee;
     const impostoValor = sim?.tax ?? 0;
     const lucroBruto = sim?.grossProfit ?? 0;
     const margemRealPercent = sim?.calculatedMargin ?? 0;
@@ -1499,6 +1622,10 @@ export function auditMergedItem(
       ...item,
       comissaoPercent: round2(comissaoPercent),
       comissaoValor: round2(comissaoValor),
+      comissaoBasePercent: round2(comissaoBasePercent),
+      comissaoBaseValor: round2(comissaoBaseValor),
+      comissaoAfiliadoPercent: round2(comissaoAfiliadoPercent),
+      comissaoAfiliadoValor: round2(comissaoAfiliadoValor),
       freteTaxaValor: round2(freteTaxaValor),
       impostoPercent: round2(params.taxPercent),
       impostoValor: round2(impostoValor),

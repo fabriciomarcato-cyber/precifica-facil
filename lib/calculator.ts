@@ -408,15 +408,17 @@ export function calculateTikTokShopPrice(
     fixedFee = 6.00;
   } else {
     // Ponto de transição na borda de R$ 50,00
-    finalPrice = price2;
+    finalPrice = Math.max(50.00, price2);
     baseCommDecimal = 0.06;
     fixedFee = 6.00;
   }
 
   const totalCommDecimal = baseCommDecimal + affiliateDecimal;
-  const commissionValue = finalPrice * totalCommDecimal;
-  const taxValue = finalPrice * taxPercent;
-  const grossProfit = finalPrice - productCost - fixedFee - commissionValue - taxValue;
+  const commissionValue = isFinite(finalPrice) ? finalPrice * totalCommDecimal : 0;
+  const taxValue = isFinite(finalPrice) ? finalPrice * taxPercent : 0;
+  const grossProfit = isFinite(finalPrice)
+    ? finalPrice - productCost - fixedFee - commissionValue - taxValue
+    : 0;
   const calculatedMargin = isFinite(finalPrice) && finalPrice > 0 ? (grossProfit / finalPrice) * 100 : 0;
 
   return {

@@ -165,16 +165,26 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
   const [mlMinMargin, setMlMinMargin] = useState<number>(settings.mercadoLivre.contributionMargin);
   const [shopeeMinMargin, setShopeeMinMargin] = useState<number>(settings.shopee.contributionMargin);
   const [tiktokMinMargin, setTiktokMinMargin] = useState<number>(settings.tiktok.contributionMargin);
+  const [tiktokAffiliate, setTiktokAffiliate] = useState<number>(
+    settings.tiktok.affiliateCommission || 0
+  );
+  const [tiktokAffiliateInput, setTiktokAffiliateInput] = useState<string>(() =>
+    String(settings.tiktok.affiliateCommission || 0).replace('.', ',')
+  );
   const [divergenceTolerance, setDivergenceTolerance] = useState<number>(5);
 
   useEffect(() => {
     setMlMinMargin(settings.mercadoLivre.contributionMargin);
     setShopeeMinMargin(settings.shopee.contributionMargin);
     setTiktokMinMargin(settings.tiktok.contributionMargin);
+    const aff = settings.tiktok.affiliateCommission || 0;
+    setTiktokAffiliate(aff);
+    setTiktokAffiliateInput(String(aff).replace('.', ','));
   }, [
     settings.mercadoLivre.contributionMargin,
     settings.shopee.contributionMargin,
     settings.tiktok.contributionMargin,
+    settings.tiktok.affiliateCommission,
   ]);
 
   // UI panels & filters
@@ -227,9 +237,15 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
   // Audit every item using exact calculator.ts rules
   const auditedItems: AutoPriceAuditedItem[] = useMemo(() => {
     return rawItems.map((item) =>
-      auditAutoPriceItem(item, settings, divergenceTolerance, channelMinMarginMap)
+      auditAutoPriceItem(
+        item,
+        settings,
+        divergenceTolerance,
+        channelMinMarginMap,
+        tiktokAffiliate
+      )
     );
-  }, [rawItems, settings, divergenceTolerance, channelMinMarginMap]);
+  }, [rawItems, settings, divergenceTolerance, channelMinMarginMap, tiktokAffiliate]);
 
   // KPI Counters
   const kpiStats = useMemo(() => {
@@ -856,7 +872,7 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                   Meta ML (%)
@@ -898,6 +914,26 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
                   max="80"
                   value={tiktokMinMargin}
                   onChange={(e) => setTiktokMinMargin(parseFloat(e.target.value) || 0)}
+                  className="w-full h-9 px-2.5 text-sm font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Afiliado TikTok (%)
+                </label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={tiktokAffiliateInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setTiktokAffiliateInput(raw);
+                    setTiktokAffiliate(Math.min(50, Math.max(0, parseNumber(raw))));
+                  }}
+                  onBlur={() =>
+                    setTiktokAffiliateInput(String(tiktokAffiliate).replace('.', ','))
+                  }
                   className="w-full h-9 px-2.5 text-sm font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
@@ -1559,6 +1595,13 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
                                 <span className="font-semibold text-slate-900 tabular-nums mt-0.5 block">
                                   {formatCurrency(item.currentCommissionValue)}
                                 </span>
+                                {item.channel === 'tiktok' &&
+                                  (item.currentAffiliateCommissionPercent ?? 0) > 0 && (
+                                    <span className="text-[10px] text-slate-500 mt-0.5 block">
+                                      {item.currentBaseCommissionPercent}% plat. +{' '}
+                                      {item.currentAffiliateCommissionPercent}% afiliado
+                                    </span>
+                                  )}
                               </div>
                               <div>
                                 <span className="block text-[11px] text-slate-500">

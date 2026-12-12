@@ -1,6 +1,5 @@
 
-// FIX: Correctly import `useState` from React to resolve syntax and reference errors.
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Platform, type AppSettings, type ShopeeSettings } from '../types';
 import { Settings } from 'lucide-react';
 import { parseNumber, parseWeight } from '../lib/calculator';
@@ -49,28 +48,56 @@ const SettingsCard: React.FC<React.PropsWithChildren<{ title: string; platform: 
 };
 
 
-const InputField: React.FC<{ label: string; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; unit?: string; isShopee?: boolean; placeholder?: string }> = ({ label, value, onChange, unit, isShopee, placeholder }) => (
-  <div className="w-full">
-    <label className={`block text-[10px] font-black uppercase tracking-wider leading-tight mb-1 ${isShopee ? 'text-white/90' : 'text-gray-600'}`}>{label}</label>
-    <div className="relative rounded-lg shadow-sm">
-      <div className="pointer-events-none absolute inset-y-0 left-0 pl-2.5 flex items-center">
-        <span className={`${isShopee ? 'text-white/70' : 'text-gray-500'} text-[10px] font-bold`}>{unit}</span>
+const InputField: React.FC<{ label: string; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; unit?: string; isShopee?: boolean; placeholder?: string }> = ({ label, value, onChange, unit, isShopee, placeholder }) => {
+  const [isFocused, setIsFocused] = useState(false);
+  const [draft, setDraft] = useState(() => String(value).replace('.', ','));
+
+  useEffect(() => {
+    if (!isFocused) {
+      setDraft(String(value).replace('.', ','));
+    }
+  }, [value, isFocused]);
+
+  return (
+    <div className="w-full">
+      <label className={`block text-[10px] font-black uppercase tracking-wider leading-tight mb-1 ${isShopee ? 'text-white/90' : 'text-gray-600'}`}>{label}</label>
+      <div className="relative rounded-lg shadow-sm">
+        <div className="pointer-events-none absolute inset-y-0 left-0 pl-2.5 flex items-center">
+          <span className={`${isShopee ? 'text-white/70' : 'text-gray-500'} text-[10px] font-bold`}>{unit}</span>
+        </div>
+        <input
+          type="text"
+          inputMode="decimal"
+          value={isFocused ? draft : String(value).replace('.', ',')}
+          onFocus={() => {
+            setIsFocused(true);
+            setDraft(String(value).replace('.', ','));
+          }}
+          onBlur={() => {
+            setIsFocused(false);
+            setDraft(String(value).replace('.', ','));
+          }}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            onChange(e);
+          }}
+          placeholder={placeholder}
+          className={`block w-full rounded-lg border-0 pl-8 pr-3 py-1.5 focus:ring-2 focus:ring-white/50 text-sm font-bold shadow-inner transition-all ${isShopee ? 'bg-white/10 text-white placeholder-white/40 ring-1 ring-white/20' : 'bg-white text-gray-900 ring-1 ring-gray-300'}`}
+        />
       </div>
-      <input
-        type="text"
-        inputMode="decimal"
-        value={value}
-        onChange={onChange}
-        placeholder={placeholder}
-        className={`block w-full rounded-lg border-0 pl-8 pr-3 py-1.5 focus:ring-2 focus:ring-white/50 text-sm font-bold shadow-inner transition-all ${isShopee ? 'bg-white/10 text-white placeholder-white/40 ring-1 ring-white/20' : 'bg-white text-gray-900 ring-1 ring-gray-300'}`}
-      />
     </div>
-  </div>
-);
+  );
+};
 
 
 export default function SettingsPanel({ initialSettings, onSave, isOpen, setIsOpen }: SettingsPanelProps) {
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSettings(initialSettings);
+    }
+  }, [isOpen, initialSettings]);
 
   const handleSave = () => {
     onSave(settings);
@@ -157,7 +184,7 @@ export default function SettingsPanel({ initialSettings, onSave, isOpen, setIsOp
 
             <SettingsCard title="Shopee" platform={Platform.SHOPEE}>
               <div className="md:col-span-2">
-                <InputField isShopee label="Margem Contribuição Shopee (%):" unit="%" value={settings.shopee.contributionMargin} onChange={(e) => handleShopeeSettingChange('contributionMargin', parseFloat(e.target.value) || 0)} />
+                <InputField isShopee label="Margem Contribuição Shopee (%):" unit="%" value={settings.shopee.contributionMargin} onChange={(e) => handleShopeeSettingChange('contributionMargin', parseNumber(e.target.value))} />
               </div>
               <div className='md:col-span-2 space-y-4'>
                 <div>

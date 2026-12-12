@@ -699,7 +699,20 @@ export default function CalculatorSection({ settings, setSettings }: CalculatorS
           )}
       </Card>
 
-      <BatchConference settings={settings} />
+      <BatchConference
+        settings={settings}
+        onTikTokAffiliateChange={(val) => {
+          if (setSettings) {
+            setSettings((prev) => ({
+              ...prev,
+              tiktok: {
+                ...prev.tiktok,
+                affiliateCommission: val,
+              },
+            }));
+          }
+        }}
+      />
     </>
   );
 }

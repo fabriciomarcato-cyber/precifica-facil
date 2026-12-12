@@ -49,6 +49,7 @@ import {
 
 interface BatchConferenceProps {
   settings: AppSettings;
+  onTikTokAffiliateChange?: (value: number) => void;
 }
 
 type AuditFilter =
@@ -61,7 +62,10 @@ type AuditFilter =
 
 type SortField = 'none' | 'sku' | 'titulo' | 'preco' | 'custo' | 'lucro' | 'margem';
 
-export default function BatchConference({ settings }: BatchConferenceProps) {
+export default function BatchConference({
+  settings,
+  onTikTokAffiliateChange,
+}: BatchConferenceProps) {
   // Canal selecionado
   const [selectedChannel, setSelectedChannel] = useState<BatchChannel>('shopee');
 
@@ -107,9 +111,19 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   const [tiktokAffiliateCommission, setTiktokAffiliateCommission] = useState<number>(
     settings.tiktok.affiliateCommission || 0
   );
+  const [taxInput, setTaxInput] = useState<string>(() =>
+    String(settings.simplesNacional).replace('.', ',')
+  );
+  const [marginInput, setMarginInput] = useState<string>(() =>
+    String(settings.shopee.contributionMargin).replace('.', ',')
+  );
+  const [affiliateInput, setAffiliateInput] = useState<string>(() =>
+    String(settings.tiktok.affiliateCommission || 0).replace('.', ',')
+  );
 
   useEffect(() => {
     setTaxPercent(settings.simplesNacional);
+    setTaxInput(String(settings.simplesNacional).replace('.', ','));
   }, [settings.simplesNacional]);
 
   useEffect(() => {
@@ -117,17 +131,20 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   }, [settings.shopee.inCampaign]);
 
   useEffect(() => {
-    setTiktokAffiliateCommission(settings.tiktok.affiliateCommission || 0);
+    const val = settings.tiktok.affiliateCommission || 0;
+    setTiktokAffiliateCommission(val);
+    setAffiliateInput(String(val).replace('.', ','));
   }, [settings.tiktok.affiliateCommission]);
 
   useEffect(() => {
-    setTargetMarginPercent(
+    const nextMargin =
       selectedChannel === 'shopee'
         ? settings.shopee.contributionMargin
         : selectedChannel === 'tiktok'
         ? settings.tiktok.contributionMargin
-        : settings.mercadoLivre.contributionMargin
-    );
+        : settings.mercadoLivre.contributionMargin;
+    setTargetMarginPercent(nextMargin);
+    setMarginInput(String(nextMargin).replace('.', ','));
   }, [
     selectedChannel,
     settings.shopee.contributionMargin,
@@ -553,6 +570,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       'Estoque Físico': it.estoqueFisico,
       'Peso Bruto (kg)': it.pesoBruto,
       'Comissão (%)': it.comissaoPercent,
+      'Comissão Base (%)': it.comissaoBasePercent ?? it.comissaoPercent,
+      'Comissão Afiliado (%)': it.comissaoAfiliadoPercent ?? 0,
+      'Comissão Afiliado (R$)': it.comissaoAfiliadoValor ?? 0,
       'Comissão (R$)': it.comissaoValor,
       'Taxa Fixa / Frete (R$)': it.freteTaxaValor,
       'Simples Nacional (R$)': it.impostoValor,
@@ -596,6 +616,10 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       Custo_Bling: it.precoCusto,
       Estoque_Fisico: it.estoqueFisico,
       Peso_Bruto_kg: it.pesoBruto,
+      Comissao_Total_Pct: it.comissaoPercent,
+      Comissao_Base_Pct: it.comissaoBasePercent ?? it.comissaoPercent,
+      Comissao_Afiliado_Pct: it.comissaoAfiliadoPercent ?? 0,
+      Comissao_Afiliado_Valor: it.comissaoAfiliadoValor ?? 0,
       Comissao_Valor: it.comissaoValor,
       Frete_Taxa: it.freteTaxaValor,
       Imposto: it.impostoValor,
@@ -630,11 +654,13 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
 
     doc.setFontSize(9);
     doc.setTextColor(100);
+    const extraInfo =
+      selectedChannel === 'tiktok' ? ` | Afiliado TikTok: ${tiktokAffiliateCommission}%` : '';
     doc.text(
       `Gerado em ${now.toLocaleDateString('pt-BR')} às ${now.toLocaleTimeString('pt-BR', {
         hour: '2-digit',
         minute: '2-digit',
-      })} | Simples: ${taxPercent}% | Margem Meta: ${targetMarginPercent}% | Itens: ${
+      })} | Simples: ${taxPercent}% | Margem Meta: ${targetMarginPercent}%${extraInfo} | Itens: ${
         filteredAndSortedItems.length
       }`,
       14,
@@ -1148,12 +1174,16 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                 Simples Nacional (%)
               </label>
               <input
-                type="number"
-                step="0.1"
-                min="0"
-                max="50"
-                value={taxPercent}
-                onChange={(e) => setTaxPercent(Math.max(0, parseFloat(e.target.value) || 0))}
+                type="text"
+                inputMode="decimal"
+                value={taxInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setTaxInput(raw);
+                  const parsed = Math.min(50, Math.max(0, parseBrazilianNumber(raw)));
+                  setTaxPercent(parsed);
+                }}
+                onBlur={() => setTaxInput(String(taxPercent).replace('.', ','))}
                 className="w-24 h-9 px-2.5 text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-300 rounded-lg tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -1163,14 +1193,16 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                 Margem Meta (%)
               </label>
               <input
-                type="number"
-                step="0.5"
-                min="0"
-                max="85"
-                value={targetMarginPercent}
-                onChange={(e) =>
-                  setTargetMarginPercent(Math.max(0, parseFloat(e.target.value) || 0))
-                }
+                type="text"
+                inputMode="decimal"
+                value={marginInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMarginInput(raw);
+                  const parsed = Math.min(85, Math.max(0, parseBrazilianNumber(raw)));
+                  setTargetMarginPercent(parsed);
+                }}
+                onBlur={() => setMarginInput(String(targetMarginPercent).replace('.', ','))}
                 className="w-24 h-9 px-2.5 text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-300 rounded-lg tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -1196,13 +1228,18 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                   Comissão Afiliado (%)
                 </label>
                 <input
-                  type="number"
-                  step="0.5"
-                  min="0"
-                  max="50"
-                  value={tiktokAffiliateCommission}
-                  onChange={(e) =>
-                    setTiktokAffiliateCommission(Math.max(0, parseFloat(e.target.value) || 0))
+                  type="text"
+                  inputMode="decimal"
+                  value={affiliateInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setAffiliateInput(raw);
+                    const parsed = Math.min(50, Math.max(0, parseBrazilianNumber(raw)));
+                    setTiktokAffiliateCommission(parsed);
+                    onTikTokAffiliateChange?.(parsed);
+                  }}
+                  onBlur={() =>
+                    setAffiliateInput(String(tiktokAffiliateCommission).replace('.', ','))
                   }
                   className="w-24 h-9 px-2.5 text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-300 rounded-lg tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
@@ -1235,6 +1272,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
               ) : isTikTok ? (
                 <span>
                   Regra TikTok Shop: &lt; R$ 50 (10% + R$ 4,00) · ≥ R$ 50 (6% + R$ 6,00)
+                  {tiktokAffiliateCommission > 0
+                    ? ` + ${tiktokAffiliateCommission}% Afiliado`
+                    : ''}
                 </span>
               ) : (
                 <span>Tabela oficial ML 2026 (Peso bruto Bling + faixa de preço)</span>
@@ -1653,8 +1693,17 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                                 )
                               </span>
                             </div>
+                            {item.channel === 'tiktok' && (item.comissaoAfiliadoPercent ?? 0) > 0 && (
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                {item.comissaoBasePercent}% plat. + {item.comissaoAfiliadoPercent}% afil.
+                              </div>
+                            )}
                             <div className="text-[11px] text-slate-500 mt-0.5">
-                              {item.channel === 'mercadolivre' ? 'Frete:' : 'Taxa:'}{' '}
+                              {item.channel === 'mercadolivre'
+                                ? 'Frete:'
+                                : item.channel === 'tiktok'
+                                ? 'Taxa fixa:'
+                                : 'Taxa:'}{' '}
                               {formatCurrency(item.freteTaxaValor)}
                             </div>
                           </td>
@@ -1762,25 +1811,48 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                                     {item.statusCruzamento}
                                   </span>
                                 </div>
-                                <div>
-                                  <span className="block text-[11px] text-slate-500">
-                                    Preço Comum / Promoção
-                                  </span>
-                                  <span className="font-semibold text-slate-900 mt-0.5 block">
-                                    {formatCurrency(item.precoComum)} /{' '}
-                                    {item.emPromocao ? formatCurrency(item.precoPromocao) : 'Sem promo'}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[11px] text-slate-500">
-                                    Peso Bruto (Bling)
-                                  </span>
-                                  <span className="font-semibold text-slate-900 mt-0.5 block">
-                                    {item.pesoBruto > 0
-                                      ? `${item.pesoBruto.toFixed(3)} kg`
-                                      : `Não informado (cálculo ${item.pesoCalculoUsado} kg)`}
-                                  </span>
-                                </div>
+                                {item.channel === 'tiktok' ? (
+                                  <>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Comissão Plataforma ({item.comissaoBasePercent ?? item.comissaoPercent}%)
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {formatCurrency(item.comissaoBaseValor ?? item.comissaoValor)}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Comissão Afiliado ({item.comissaoAfiliadoPercent ?? 0}%)
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {formatCurrency(item.comissaoAfiliadoValor ?? 0)}
+                                      </span>
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Preço Comum / Promoção
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {formatCurrency(item.precoComum)} /{' '}
+                                        {item.emPromocao ? formatCurrency(item.precoPromocao) : 'Sem promo'}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Peso Bruto (Bling)
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {item.pesoBruto > 0
+                                          ? `${item.pesoBruto.toFixed(3)} kg`
+                                          : `Não informado (cálculo ${item.pesoCalculoUsado} kg)`}
+                                      </span>
+                                    </div>
+                                  </>
+                                )}
                                 <div>
                                   <span className="block text-[11px] text-slate-500">
                                     Estoque Físico (Bling)

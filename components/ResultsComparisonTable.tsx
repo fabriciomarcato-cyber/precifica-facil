@@ -91,10 +91,16 @@ export default function ResultsComparisonTable({
         return `Comissão ${formatPercentage(res.commissionPercent)}${settings.shopee.inCampaign ? ' · Campanha +2,5%' : ''}`;
       case Platform.SHEIN:
         return `Comissão fixa ${formatPercentage(res.commissionPercent)} · Peso ${weight}kg`;
-      case Platform.TIKTOK_SHOP:
-        return res.sellingPrice && res.sellingPrice < 50
-          ? '10% + R$ 4,00 (< R$ 50)'
-          : '6% + R$ 6,00 (≥ R$ 50)';
+      case Platform.TIKTOK_SHOP: {
+        const baseLabel =
+          res.sellingPrice && res.sellingPrice < 50
+            ? '10% + R$ 4,00 (< R$ 50)'
+            : '6% + R$ 6,00 (≥ R$ 50)';
+        const affiliatePct = settings.tiktok.affiliateCommission || 0;
+        return affiliatePct > 0
+          ? `${baseLabel} + ${affiliatePct}% afiliado`
+          : baseLabel;
+      }
       case Platform.INSTAGRAM:
         return `Taxas recebimento (${formatPercentage(res.commissionPercent)})`;
       default:
@@ -304,6 +310,13 @@ export default function ResultsComparisonTable({
                           <span className="font-semibold text-slate-900 tabular-nums mt-0.5 block">
                             {formatCurrency(res.commission)}
                           </span>
+                          {res.platform === Platform.TIKTOK_SHOP &&
+                            (settings.tiktok.affiliateCommission || 0) > 0 && (
+                              <span className="text-[10px] text-slate-500 mt-0.5 block">
+                                {res.sellingPrice && res.sellingPrice < 50 ? '10%' : '6%'} base +{' '}
+                                {settings.tiktok.affiliateCommission}% afiliado
+                              </span>
+                            )}
                         </div>
 
                         <div>
