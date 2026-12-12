@@ -12,17 +12,20 @@ import {
   MLListingType,
   MercadoLivreSheetRow,
   ShopeeCommonRow,
+  TikTokShopSheetRow,
   auditMergedItem,
   generateBlingSampleWorkbook,
   generateMLSampleWorkbook,
   generateShopeeCommonSampleWorkbook,
   generateShopeePromoSampleWorkbook,
+  generateTikTokSampleWorkbook,
   mergeMarketplaceWithBling,
   parseBlingWorkbook,
   parseBrazilianNumber,
   parseMercadoLivreSheetWorkbook,
   parseShopeeCommonWorkbook,
   parseShopeePromoWorkbook,
+  parseTikTokShopWorkbook,
 } from '../lib/mergeMarketplaceData';
 import {
   AlertCircle,
@@ -85,6 +88,11 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     rows: MercadoLivreSheetRow[];
   } | null>(null);
 
+  const [tiktokSheetData, setTiktokSheetData] = useState<{
+    fileName: string;
+    rows: TikTokShopSheetRow[];
+  } | null>(null);
+
   // Ajustes manuais pontuais de custo por linha (chave = skuNormalizado ou item.id)
   const [manualCostOverrides, setManualCostOverrides] = useState<Record<string, number>>({});
   const [costBuffers, setCostBuffers] = useState<Record<string, string>>({});
@@ -96,6 +104,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   );
   const [mlListingType, setMlListingType] = useState<MLListingType>('classico');
   const [shopeeInCampaign, setShopeeInCampaign] = useState<boolean>(settings.shopee.inCampaign);
+  const [tiktokAffiliateCommission, setTiktokAffiliateCommission] = useState<number>(
+    settings.tiktok.affiliateCommission || 0
+  );
 
   useEffect(() => {
     setTaxPercent(settings.simplesNacional);
@@ -106,14 +117,21 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   }, [settings.shopee.inCampaign]);
 
   useEffect(() => {
+    setTiktokAffiliateCommission(settings.tiktok.affiliateCommission || 0);
+  }, [settings.tiktok.affiliateCommission]);
+
+  useEffect(() => {
     setTargetMarginPercent(
       selectedChannel === 'shopee'
         ? settings.shopee.contributionMargin
+        : selectedChannel === 'tiktok'
+        ? settings.tiktok.contributionMargin
         : settings.mercadoLivre.contributionMargin
     );
   }, [
     selectedChannel,
     settings.shopee.contributionMargin,
+    settings.tiktok.contributionMargin,
     settings.mercadoLivre.contributionMargin,
   ]);
 
@@ -136,6 +154,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   const shopeeCommonInputRef = useRef<HTMLInputElement>(null);
   const shopeePromoInputRef = useRef<HTMLInputElement>(null);
   const mlInputRef = useRef<HTMLInputElement>(null);
+  const tiktokInputRef = useRef<HTMLInputElement>(null);
 
   const showFeedbackSuccess = (msg: string) => {
     setErrorMsg('');
@@ -284,6 +303,25 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     });
   };
 
+  // Upload 4: Arquivo Bruto TikTok Shop
+  const handleTikTokUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    readWorkbookFile(file, (wb) => {
+      const { rows, errors } = parseTikTokShopWorkbook(wb);
+      if (rows.length === 0) {
+        showFeedbackError(errors.join(' '));
+      } else {
+        setTiktokSheetData({ fileName: file.name, rows });
+        setCurrentPage(1);
+        showFeedbackSuccess(
+          `Planilha TikTok Shop "${file.name}" carregada (${rows.length} anúncios válidos).`
+        );
+      }
+      if (tiktokInputRef.current) tiktokInputRef.current.value = '';
+    });
+  };
+
   // Carregar exemplo completo de acordo com o canal selecionado
   const handleLoadSample = () => {
     const blingWb = generateBlingSampleWorkbook();
@@ -303,6 +341,13 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       });
       showFeedbackSuccess(
         'Exemplo Shopee + Bling carregado: 5 anúncios (2 em promoção e 1 alerta SEM_CUSTO_BLING).'
+      );
+    } else if (selectedChannel === 'tiktok') {
+      const tiktokWb = generateTikTokSampleWorkbook();
+      const { rows } = parseTikTokShopWorkbook(tiktokWb);
+      setTiktokSheetData({ fileName: 'Exemplo_TikTok_Shop_Bruto.xlsx', rows });
+      showFeedbackSuccess(
+        'Exemplo TikTok Shop + Bling carregado: 6 anúncios válidos (linhas de instrução ignoradas e 1 alerta SEM_CUSTO_BLING).'
       );
     } else {
       const mlWb = generateMLSampleWorkbook();
@@ -330,10 +375,19 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       shopeeCommonRows: shopeeCommonData?.rows ?? [],
       shopeePromoMap: shopeePromoData?.promoMap ?? null,
       mlRows: mlSheetData?.rows ?? [],
+      tiktokRows: tiktokSheetData?.rows ?? [],
       fallbackWeightKg,
     });
     return { mergedItems: res.items, mergeSummary: res.summary };
-  }, [selectedChannel, blingData, shopeeCommonData, shopeePromoData, mlSheetData, fallbackWeightKg]);
+  }, [
+    selectedChannel,
+    blingData,
+    shopeeCommonData,
+    shopeePromoData,
+    mlSheetData,
+    tiktokSheetData,
+    fallbackWeightKg,
+  ]);
 
   const auditParams: AuditBatchParams = useMemo(
     () => ({
@@ -344,6 +398,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       mlPremiumCommission: settings.mercadoLivre.premiumCommission,
       fallbackWeightKg,
       shopeeInCampaign,
+      tiktokAffiliateCommission,
     }),
     [
       taxPercent,
@@ -353,6 +408,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       settings.mercadoLivre.premiumCommission,
       fallbackWeightKg,
       shopeeInCampaign,
+      tiktokAffiliateCommission,
     ]
   );
 
@@ -463,13 +519,25 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     setManualCostOverrides((prev) => ({ ...prev, [key]: parsed }));
   };
 
+  const getChannelDisplayLabel = (channel: BatchChannel): string => {
+    if (channel === 'shopee') return 'Shopee';
+    if (channel === 'tiktok') return 'TikTok Shop';
+    return 'Mercado Livre';
+  };
+
+  const getChannelFileSlug = (channel: BatchChannel): string => {
+    if (channel === 'shopee') return 'Shopee';
+    if (channel === 'tiktok') return 'TikTok_Shop';
+    return 'Mercado_Livre';
+  };
+
   // Exportações (XLSX, CSV e PDF)
   const handleExportExcel = () => {
     if (filteredAndSortedItems.length === 0) return;
     const rows = filteredAndSortedItems.map((it) => ({
       SKU: it.sku,
       'Produto / Anúncio': it.titulo,
-      Canal: it.channel === 'shopee' ? 'Shopee' : 'Mercado Livre',
+      Canal: getChannelDisplayLabel(it.channel),
       'Tipo de Anúncio':
         it.channel === 'mercadolivre'
           ? it.tipoAnuncioAplicado === 'premium'
@@ -502,7 +570,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Auditoria Lote');
-    const channelSlug = selectedChannel === 'shopee' ? 'Shopee' : 'Mercado_Livre';
+    const channelSlug = getChannelFileSlug(selectedChannel);
     XLSX.writeFile(
       wb,
       `Auditoria_Lote_${channelSlug}_${new Date().toISOString().split('T')[0]}.xlsx`
@@ -514,6 +582,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     const rows = filteredAndSortedItems.map((it) => ({
       SKU: it.sku,
       Titulo: it.titulo,
+      Canal: getChannelDisplayLabel(it.channel),
       Tipo_Anuncio:
         it.channel === 'mercadolivre'
           ? it.tipoAnuncioAplicado === 'premium'
@@ -541,7 +610,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Auditoria_Lote_${selectedChannel}_${new Date().toISOString().split('T')[0]}.csv`;
+    link.download = `Auditoria_Lote_${getChannelFileSlug(selectedChannel)}_${
+      new Date().toISOString().split('T')[0]
+    }.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -551,7 +622,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     if (filteredAndSortedItems.length === 0) return;
     const doc = new jsPDF({ orientation: 'landscape' });
     const now = new Date();
-    const channelLabel = selectedChannel === 'shopee' ? 'Shopee' : 'Mercado Livre';
+    const channelLabel = getChannelDisplayLabel(selectedChannel);
 
     doc.setFontSize(15);
     doc.setTextColor(15, 23, 42);
@@ -616,7 +687,9 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
       headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] },
     });
 
-    doc.save(`Auditoria_Lote_${selectedChannel}_${now.toISOString().split('T')[0]}.pdf`);
+    doc.save(
+      `Auditoria_Lote_${getChannelFileSlug(selectedChannel)}_${now.toISOString().split('T')[0]}.pdf`
+    );
   };
 
   const handleDownloadTemplates = () => {
@@ -624,6 +697,8 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     if (selectedChannel === 'shopee') {
       XLSX.writeFile(generateShopeeCommonSampleWorkbook(), 'Modelo_Shopee_Preco_Comum.xlsx');
       XLSX.writeFile(generateShopeePromoSampleWorkbook(), 'Modelo_Shopee_Promocao.xlsx');
+    } else if (selectedChannel === 'tiktok') {
+      XLSX.writeFile(generateTikTokSampleWorkbook(), 'Modelo_TikTok_Shop.xlsx');
     } else {
       XLSX.writeFile(generateMLSampleWorkbook(), 'Modelo_Mercado_Livre.xlsx');
     }
@@ -633,6 +708,8 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
     if (selectedChannel === 'shopee') {
       setShopeeCommonData(null);
       setShopeePromoData(null);
+    } else if (selectedChannel === 'tiktok') {
+      setTiktokSheetData(null);
     } else {
       setMlSheetData(null);
     }
@@ -644,6 +721,8 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
   };
 
   const isShopee = selectedChannel === 'shopee';
+  const isTikTok = selectedChannel === 'tiktok';
+  const isML = selectedChannel === 'mercadolivre';
 
   return (
     <section
@@ -657,13 +736,13 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
             Conferência em Lote — Auditoria de Preços e Margens
           </h2>
           <p className="text-sm text-slate-500 mt-1">
-            Cruzamento automático por SKU entre a base do Bling e suas planilhas da Shopee ou
-            Mercado Livre, sem PROCV manual.
+            Cruzamento automático por SKU entre a base do Bling e suas planilhas da Shopee,
+            Mercado Livre ou TikTok Shop, sem PROCV manual.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Seletor claro entre Shopee e Mercado Livre */}
+          {/* Seletor entre Shopee, Mercado Livre e TikTok Shop */}
           <div
             role="tablist"
             aria-label="Selecionar canal para conferência em lote"
@@ -678,7 +757,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                 setAuditFilter('all');
                 setCurrentPage(1);
               }}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 isShopee
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -690,20 +769,38 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
             <button
               type="button"
               role="tab"
-              aria-selected={!isShopee}
+              aria-selected={isML}
               onClick={() => {
                 setSelectedChannel('mercadolivre');
                 setAuditFilter('all');
                 setCurrentPage(1);
               }}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                !isShopee
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                isML
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 ring-1 ring-yellow-500/40 shrink-0" />
               <span>Mercado Livre</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isTikTok}
+              onClick={() => {
+                setSelectedChannel('tiktok');
+                setAuditFilter('all');
+                setCurrentPage(1);
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                isTikTok
+                  ? 'bg-[#010101] text-white border border-[#FE2C55] shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-[#010101] ring-1 ring-[#FE2C55] shrink-0" />
+              <span>TikTok Shop</span>
             </button>
           </div>
 
@@ -912,6 +1009,67 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                 </div>
               </div>
             </>
+          ) : isTikTok ? (
+            /* TikTok Shop Arquivo Bruto */
+            <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-[#010101] ring-1 ring-[#FE2C55] shrink-0" />
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                      2. Planilha do TikTok Shop
+                    </span>
+                  </div>
+                  {tiktokSheetData ? (
+                    <span className="text-xs font-semibold text-emerald-700 tabular-nums">
+                      {tiktokSheetData.rows.length} anúncios
+                    </span>
+                  ) : (
+                    <span className="text-xs text-slate-400">Arquivo bruto</span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Aceita exportação bruta (linha 3; ignora avisos):{' '}
+                  <strong>Nome do produto</strong> (Col. C),{' '}
+                  <strong>Preço de varejo</strong> (Col. F) e{' '}
+                  <strong>SKU do vendedor</strong> (Col. G).
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <input
+                  ref={tiktokInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={handleTikTokUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => tiktokInputRef.current?.click()}
+                  className={`flex-1 h-10 inline-flex items-center justify-center gap-2 px-3 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                    tiktokSheetData
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                      : 'bg-[#010101] text-white border-[#FE2C55] hover:bg-slate-900'
+                  }`}
+                >
+                  <FileUp className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    {tiktokSheetData ? tiktokSheetData.fileName : 'Enviar Planilha TikTok Shop'}
+                  </span>
+                </button>
+                {tiktokSheetData && (
+                  <button
+                    type="button"
+                    onClick={() => setTiktokSheetData(null)}
+                    aria-label="Remover planilha do TikTok Shop"
+                    className="h-10 w-10 inline-flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
           ) : (
             /* Mercado Livre Arquivo Único */
             <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
@@ -1032,6 +1190,23 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                   <span>Campanha Destaque (+2,5%)</span>
                 </label>
               </div>
+            ) : isTikTok ? (
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Comissão Afiliado (%)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="50"
+                  value={tiktokAffiliateCommission}
+                  onChange={(e) =>
+                    setTiktokAffiliateCommission(Math.max(0, parseFloat(e.target.value) || 0))
+                  }
+                  className="w-24 h-9 px-2.5 text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-300 rounded-lg tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
             ) : (
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
@@ -1056,6 +1231,10 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
               {isShopee ? (
                 <span>
                   Regra {settings.shopee.sellerType.toUpperCase()} · Taxa fixa R$ 4,50 (≤ R$ 79,99)
+                </span>
+              ) : isTikTok ? (
+                <span>
+                  Regra TikTok Shop: &lt; R$ 50 (10% + R$ 4,00) · ≥ R$ 50 (6% + R$ 6,00)
                 </span>
               ) : (
                 <span>Tabela oficial ML 2026 (Peso bruto Bling + faixa de preço)</span>
@@ -1464,7 +1643,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                               {formatCurrency(item.comissaoValor)}{' '}
                               <span className="text-slate-400">
                                 ({item.comissaoPercent}%
-                                {!isShopee && item.tipoAnuncioAplicado
+                                {item.channel === 'mercadolivre' && item.tipoAnuncioAplicado
                                   ? ` · ${
                                       item.tipoAnuncioAplicado === 'premium'
                                         ? 'Premium'
@@ -1475,7 +1654,8 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
                               </span>
                             </div>
                             <div className="text-[11px] text-slate-500 mt-0.5">
-                              {isShopee ? 'Taxa:' : 'Frete:'} {formatCurrency(item.freteTaxaValor)}
+                              {item.channel === 'mercadolivre' ? 'Frete:' : 'Taxa:'}{' '}
+                              {formatCurrency(item.freteTaxaValor)}
                             </div>
                           </td>
 
@@ -1694,6 +1874,8 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
             <p className="text-xs text-slate-500">
               {isShopee
                 ? 'Carregue a Base do Bling, o arquivo de Preço Comum da Shopee e opcionalmente a planilha de Promoção Shopee. O sistema faz o cruzamento por SKU automaticamente.'
+                : isTikTok
+                ? 'Carregue a Base do Bling e a planilha bruta exportada do TikTok Shop. O sistema lê automaticamente o cabeçalho na linha 3, ignora linhas de instrução e cruza o SKU do vendedor com o Bling.'
                 : 'Carregue a Base do Bling e a planilha do Mercado Livre. O sistema cruza o SKU, resolve preços promocionais e aplica o Peso bruto do Bling na tabela de frete do ML.'}
             </p>
           </div>
@@ -1704,7 +1886,7 @@ export default function BatchConference({ settings }: BatchConferenceProps) {
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
             >
               <FileSpreadsheet className="w-4 h-4" />
-              Carregar Exemplo ({isShopee ? 'Shopee + Bling' : 'Mercado Livre + Bling'})
+              Carregar Exemplo ({getChannelDisplayLabel(selectedChannel)} + Bling)
             </button>
             <button
               type="button"
