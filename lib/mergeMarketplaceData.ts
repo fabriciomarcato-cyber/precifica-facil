@@ -34,14 +34,25 @@ export interface ShopeePromoParseResult {
   totalRows: number;
 }
 
+export type PriceSourceType = 'normal' | 'promocao' | 'atacado';
+
 export interface MercadoLivreSheetRow {
   skuNormalizado: string;
   skuOriginal: string;
   titulo: string;
   precoComum: number;
   precoPromocao: number;
+  precoAtacadoMinimo?: number;
+  precosAtacado?: number[];
+  precoFinalPlanilha: number;
+  fontePreco: PriceSourceType;
   tarifaPlanilhaPercent?: number;
   tipoAnuncio?: MLListingType;
+  alturaCm?: number;
+  larguraCm?: number;
+  profundidadeCm?: number;
+  pesoFisicoPlanilhaKg?: number;
+  pesoVolumetricoKg?: number;
 }
 
 export interface TikTokShopSheetRow {
@@ -59,11 +70,21 @@ export interface MergedMarketplaceItem {
   titulo: string;
   precoComum: number;
   precoPromocao: number;
+  precoAtacadoMinimo?: number;
+  fontePreco?: PriceSourceType;
   precoFinalVenda: number;
+  precoOriginalImportado?: number;
+  precoSimulado?: boolean;
   emPromocao: boolean;
+  emAtacado?: boolean;
   precoCusto: number;
   estoqueFisico: number;
   pesoBruto: number;
+  pesoFisicoPlanilha?: number;
+  alturaCm?: number;
+  larguraCm?: number;
+  profundidadeCm?: number;
+  pesoVolumetricoKg?: number;
   pesoCalculoUsado: number;
   semPesoBling: boolean;
   statusCruzamento: CruzamentoStatus;
@@ -285,13 +306,40 @@ function parsePercentCell(value: unknown): number | undefined {
     return value > 0 && value <= 1 ? Math.round(value * 10000) / 100 : value;
   }
   const rawStr = String(value).trim();
+  if (!rawStr || rawStr === '-') return undefined;
   const hasPercentSign = rawStr.includes('%');
-  const num = parseBrazilianNumber(rawStr.replace('%', ''));
-  if (num <= 0) return undefined;
-  if (num > 0 && num <= 1 && !hasPercentSign) {
-    return Math.round(num * 10000) / 100;
+  const strictNum = parseStrictPriceValue(rawStr.replace(/%/g, '').trim());
+  if (strictNum === null || strictNum <= 0) return undefined;
+  if (strictNum > 0 && strictNum <= 1 && !hasPercentSign) {
+    return Math.round(strictNum * 10000) / 100;
   }
-  return num;
+  return strictNum;
+}
+
+function parsePositiveMetric(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  const rawStr = String(value).trim();
+  if (!rawStr || rawStr === '-') return 0;
+  const cleaned = rawStr.replace(/\s*(cm|kg)$/i, '').trim();
+  const parsed = parseStrictPriceValue(cleaned);
+  return parsed !== null && parsed > 0 ? parsed : 0;
+}
+
+function parsePositiveWeightKg(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  const rawStr = String(value).trim();
+  if (!rawStr || rawStr === '-') return 0;
+  const hasExplicitGrams = /\d\s*g\b/i.test(rawStr) && !/kg/i.test(rawStr);
+  const cleaned = rawStr.replace(/\s*(kg|g)$/i, '').trim();
+  const parsed = parseStrictPriceValue(cleaned);
+  if (parsed === null || parsed <= 0) return 0;
+  return hasExplicitGrams ? parsed / 1000 : parsed;
 }
 
 function extractFullSheetRows(ws: XLSX.WorkSheet | undefined): any[][] {
@@ -819,24 +867,34 @@ export function parseShopeePromoWorkbook(workbook: XLSX.WorkBook): {
   return { result: { promoMap, totalRows }, errors };
 }
 
+interface MLColumnMap {
+  sku: number;
+  titulo: number;
+  preco: number;
+  promo: number;
+  tieredPrices: number[];
+  tarifa: number;
+  tipo: number;
+  altura: number;
+  largura: number;
+  profundidade: number;
+  pesoFisico: number;
+}
+
 interface MLHeaderCandidate {
   sheetName: string;
   rawRows: any[][];
   headerRowIndex: number;
-  cols: {
-    sku: number;
-    titulo: number;
-    preco: number;
-    promo: number;
-    tarifa: number;
-    tipo: number;
-  };
+  dataStartRowIndex: number;
+  cols: MLColumnMap;
   normalizedHeaders: string[];
   score: number;
   requiredCount: number;
 }
 
-function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'rawRows' | 'headerRowIndex'> {
+function matchMLHeaderRow(
+  row: any[]
+): Omit<MLHeaderCandidate, 'sheetName' | 'rawRows' | 'headerRowIndex' | 'dataStartRowIndex'> {
   const normalizedCells = row.map((cell) => normalizeHeaderText(cell));
   const normalizedHeaders = normalizedCells.filter(Boolean);
 
@@ -844,45 +902,119 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
   let tituloIdx = -1;
   let precoIdx = -1;
   let promoIdx = -1;
+  const tieredSet = new Set<number>();
   let tarifaIdx = -1;
   let tipoIdx = -1;
+  let alturaIdx = -1;
+  let larguraIdx = -1;
+  let profundidadeIdx = -1;
+  let pesoFisicoIdx = -1;
 
-  // Passo 1: correspondências exatas / prioritárias (independente da ordem das colunas)
+  // Passo 1: correspondências exatas (identificadores internos da linha 1 e nomes PT da linha 4)
   for (let c = 0; c < normalizedCells.length; c++) {
     const cell = normalizedCells[c];
     if (!cell) continue;
 
-    if (skuIdx === -1 && (cell === 'sku' || cell === 'codigo sku' || cell === 'codigo (sku)' || cell === 'codigo(sku)')) {
+    if (
+      skuIdx === -1 &&
+      (cell === 'sku' ||
+        cell === 'seller_sku' ||
+        cell === 'seller sku' ||
+        cell === 'codigo_sku' ||
+        cell === 'codigo sku' ||
+        cell === 'codigo (sku)' ||
+        cell === 'codigo(sku)')
+    ) {
       skuIdx = c;
-    } else if (tituloIdx === -1 && (cell === 'titulo' || cell === 'titulo do anuncio')) {
+    } else if (
+      tituloIdx === -1 &&
+      (cell === 'title' || cell === 'item_title' || cell === 'titulo' || cell === 'titulo do anuncio')
+    ) {
       tituloIdx = c;
     } else if (
       promoIdx === -1 &&
-      (cell === 'preco em promocao' || cell === 'preco promocional' || cell === 'preco de promocao')
+      (cell === 'sale_price' ||
+        cell === 'promo_price' ||
+        cell === 'preco em promocao' ||
+        cell === 'preco promocional' ||
+        cell === 'preco de promocao')
     ) {
       promoIdx = c;
     } else if (
+      /^tiered_pricing_price_\d+$/.test(cell) ||
+      cell === 'preco de cada unidade' ||
+      cell === 'preco unitario atacado'
+    ) {
+      tieredSet.add(c);
+    } else if (
       precoIdx === -1 &&
-      (cell === 'preco' || cell === 'preco (r$)' || cell === 'preco atual' || cell === 'preco de venda' || cell === 'valor')
+      (cell === 'price' ||
+        cell === 'regular_price' ||
+        cell === 'preco' ||
+        cell === 'preco (r$)' ||
+        cell === 'preco atual' ||
+        cell === 'preco de venda' ||
+        cell === 'valor')
     ) {
       precoIdx = c;
     } else if (
       tipoIdx === -1 &&
-      (cell === 'tipo de anuncio' || cell === 'tipo anuncio' || cell === 'exposicao' || cell === 'tipo')
+      (cell === 'listing_type' ||
+        cell === 'listing_type_id' ||
+        cell === 'tipo de anuncio' ||
+        cell === 'tipo anuncio' ||
+        cell === 'exposicao' ||
+        cell === 'tipo')
     ) {
       tipoIdx = c;
     } else if (
       tarifaIdx === -1 &&
-      (cell === 'tarifa de venda' || cell === 'tarifa' || cell === 'comissao')
+      (cell === 'fee_per_sale' ||
+        cell === 'sale_fee' ||
+        cell === 'tarifa de venda' ||
+        cell === 'tarifa' ||
+        cell === 'comissao')
     ) {
       tarifaIdx = c;
+    } else if (
+      alturaIdx === -1 &&
+      (cell === 'shipping_height' || cell === 'height' || cell === 'altura (cm)' || cell === 'altura')
+    ) {
+      alturaIdx = c;
+    } else if (
+      larguraIdx === -1 &&
+      (cell === 'shipping_width' || cell === 'width' || cell === 'largura (cm)' || cell === 'largura')
+    ) {
+      larguraIdx = c;
+    } else if (
+      profundidadeIdx === -1 &&
+      (cell === 'shipping_depth' ||
+        cell === 'depth' ||
+        cell === 'shipping_length' ||
+        cell === 'length' ||
+        cell === 'profundidade (cm)' ||
+        cell === 'profundidade' ||
+        cell === 'comprimento (cm)' ||
+        cell === 'comprimento')
+    ) {
+      profundidadeIdx = c;
+    } else if (
+      pesoFisicoIdx === -1 &&
+      (cell === 'shipping_weight' ||
+        cell === 'weight' ||
+        cell === 'package_weight' ||
+        cell === 'peso fisico (kg)' ||
+        cell === 'peso fisico' ||
+        cell === 'peso (kg)')
+    ) {
+      pesoFisicoIdx = c;
     }
   }
 
   // Passo 2: variações parciais / flexíveis para colunas ainda não mapeadas
   for (let c = 0; c < normalizedCells.length; c++) {
     const cell = normalizedCells[c];
-    if (!cell) continue;
+    if (!cell || tieredSet.has(c)) continue;
 
     if (
       skuIdx === -1 &&
@@ -899,7 +1031,11 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
       c !== precoIdx &&
       c !== promoIdx &&
       c !== tipoIdx &&
-      (cell.includes('titulo') || cell === 'nome' || cell === 'nome do produto' || cell === 'produto' || (cell.includes('anuncio') && !cell.includes('tipo')))
+      (cell.includes('titulo') ||
+        cell === 'nome' ||
+        cell === 'nome do produto' ||
+        cell === 'produto' ||
+        (cell.includes('anuncio') && !cell.includes('tipo')))
     ) {
       tituloIdx = c;
     } else if (
@@ -908,16 +1044,27 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
       c !== tituloIdx &&
       c !== precoIdx &&
       c !== tipoIdx &&
-      (cell.includes('em promocao') || cell.includes('preco promoc') || cell.includes('promocao') || cell.includes('desconto'))
+      (cell.includes('em promocao') ||
+        cell.includes('preco promoc') ||
+        cell.includes('promocao') ||
+        cell.includes('desconto'))
     ) {
       promoIdx = c;
+    } else if (
+      cell.includes('preco de cada unidade') ||
+      (cell.includes('atacado') && cell.includes('preco'))
+    ) {
+      tieredSet.add(c);
     } else if (
       precoIdx === -1 &&
       c !== skuIdx &&
       c !== tituloIdx &&
       c !== promoIdx &&
       c !== tipoIdx &&
-      ((cell.includes('preco') && !cell.includes('promoc') && !cell.includes('custo')) ||
+      ((cell.includes('preco') &&
+        !cell.includes('promoc') &&
+        !cell.includes('custo') &&
+        !cell.includes('cada unidade')) ||
         (cell.includes('valor') && !cell.includes('custo') && !cell.includes('frete')))
     ) {
       precoIdx = c;
@@ -927,7 +1074,10 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
       c !== tituloIdx &&
       c !== precoIdx &&
       c !== promoIdx &&
-      (cell.includes('tipo de anuncio') || cell.includes('tipo anuncio') || cell.includes('exposicao') || cell.includes('modalidade'))
+      (cell.includes('tipo de anuncio') ||
+        cell.includes('tipo anuncio') ||
+        cell.includes('exposicao') ||
+        cell.includes('modalidade'))
     ) {
       tipoIdx = c;
     } else if (
@@ -940,18 +1090,43 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
       (cell.includes('tarifa') || cell.includes('comissao'))
     ) {
       tarifaIdx = c;
+    } else if (alturaIdx === -1 && cell.includes('altura')) {
+      alturaIdx = c;
+    } else if (larguraIdx === -1 && cell.includes('largura')) {
+      larguraIdx = c;
+    } else if (
+      profundidadeIdx === -1 &&
+      (cell.includes('profundidade') || cell.includes('comprimento'))
+    ) {
+      profundidadeIdx = c;
+    } else if (
+      pesoFisicoIdx === -1 &&
+      cell.includes('peso') &&
+      !cell.includes('volum') &&
+      !cell.includes('cubad')
+    ) {
+      pesoFisicoIdx = c;
     }
   }
+
+  const tieredPrices = Array.from(tieredSet).sort((a, b) => a - b);
 
   let score = 0;
   if (skuIdx !== -1) score += 5;
   if (precoIdx !== -1) score += 5;
   if (tituloIdx !== -1) score += 3;
   if (promoIdx !== -1) score += 3;
+  if (tieredPrices.length > 0) score += 3;
   if (tipoIdx !== -1) score += 3;
-  if (tarifaIdx !== -1) score += 1;
+  if (tarifaIdx !== -1) score += 2;
+  if (alturaIdx !== -1) score += 1;
+  if (larguraIdx !== -1) score += 1;
+  if (profundidadeIdx !== -1) score += 1;
+  if (pesoFisicoIdx !== -1) score += 1;
 
-  const requiredCount = (skuIdx !== -1 ? 1 : 0) + (precoIdx !== -1 || promoIdx !== -1 ? 1 : 0);
+  const requiredCount =
+    (skuIdx !== -1 ? 1 : 0) +
+    (precoIdx !== -1 || promoIdx !== -1 || tieredPrices.length > 0 ? 1 : 0);
 
   return {
     cols: {
@@ -959,8 +1134,13 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
       titulo: tituloIdx,
       preco: precoIdx,
       promo: promoIdx,
+      tieredPrices,
       tarifa: tarifaIdx,
       tipo: tipoIdx,
+      altura: alturaIdx,
+      largura: larguraIdx,
+      profundidade: profundidadeIdx,
+      pesoFisico: pesoFisicoIdx,
     },
     normalizedHeaders,
     score,
@@ -968,13 +1148,64 @@ function matchMLHeaderRow(row: any[]): Omit<MLHeaderCandidate, 'sheetName' | 'ra
   };
 }
 
+function mergeMLColumnMaps(primary: MLColumnMap, secondary: MLColumnMap): MLColumnMap {
+  const pick = (a: number, b: number) => (a !== -1 ? a : b);
+  const tieredSet = new Set<number>([...primary.tieredPrices, ...secondary.tieredPrices]);
+  return {
+    sku: pick(primary.sku, secondary.sku),
+    titulo: pick(primary.titulo, secondary.titulo),
+    preco: pick(primary.preco, secondary.preco),
+    promo: pick(primary.promo, secondary.promo),
+    tieredPrices: Array.from(tieredSet).sort((a, b) => a - b),
+    tarifa: pick(primary.tarifa, secondary.tarifa),
+    tipo: pick(primary.tipo, secondary.tipo),
+    altura: pick(primary.altura, secondary.altura),
+    largura: pick(primary.largura, secondary.largura),
+    profundidade: pick(primary.profundidade, secondary.profundidade),
+    pesoFisico: pick(primary.pesoFisico, secondary.pesoFisico),
+  };
+}
+
+function isMLWorkbookSheetVisible(workbook: XLSX.WorkBook, sheetName: string): boolean {
+  const sheetMeta = workbook.Workbook?.Sheets;
+  if (!Array.isArray(sheetMeta)) return true;
+  const idx = workbook.SheetNames.indexOf(sheetName);
+  if (idx === -1) return false;
+  const hiddenState = sheetMeta[idx]?.Hidden;
+  return hiddenState === undefined || hiddenState === 0;
+}
+
+function isMLIgnoredSheetName(sheetName: string): boolean {
+  const norm = normalizeHeaderText(sheetName);
+  return norm === 'ajuda' || norm === 'help' || norm === 'instrucoes' || norm.startsWith('ajuda ');
+}
+
+function isMLInternalIdentifierRow(row: any[]): boolean {
+  if (!Array.isArray(row)) return false;
+  const cells = row.map((c) => normalizeHeaderText(c)).filter(Boolean);
+  const internalMatches = cells.filter(
+    (c) =>
+      c === 'price' ||
+      c === 'sale_price' ||
+      c === 'listing_type' ||
+      c === 'fee_per_sale' ||
+      c === 'shipping_height' ||
+      c === 'shipping_width' ||
+      c === 'shipping_depth' ||
+      c === 'shipping_weight' ||
+      /^tiered_pricing_price_\d+$/.test(c)
+  );
+  return internalMatches.length >= 2;
+}
+
 /**
- * Lê o Arquivo Único do Mercado Livre:
- * - SKU
- * - Título
- * - Preço
- * - Preço em promoção
- * - Tipo de anúncio (Clássico ou Premium)
+ * Lê o Arquivo Real do Mercado Livre:
+ * - Prioriza especificamente a aba "Anúncios" (ignorando "Ajuda" e abas ocultas)
+ * - Suporta identificadores internos (Linha 1) e cabeçalhos em português (Linha 4),
+ *   iniciando a leitura de dados a partir da Linha 7 no template oficial (ou após o cabeçalho)
+ * - Calcula o menor preço válido entre Preço, Promoção e Atacado (5 faixas)
+ * - Extrai Altura, Largura, Profundidade e Peso físico (kg) para cálculo de peso volumétrico
+ * - Extrai Tipo de anúncio e Tarifa de venda (com fallback se 0, "-" ou vazio)
  */
 export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
   rows: MercadoLivreSheetRow[];
@@ -987,16 +1218,34 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
     return { rows: parsed, errors: ['A planilha do Mercado Livre está vazia.'] };
   }
 
+  // 1. Seleção de aba: prioriza especificamente "Anúncios", ignorando "Ajuda" e abas ocultas
+  const exactAnunciosSheets = workbook.SheetNames.filter(
+    (name) => normalizeHeaderText(name) === 'anuncios' && isMLWorkbookSheetVisible(workbook, name)
+  );
+  const sheetsToScan =
+    exactAnunciosSheets.length > 0
+      ? exactAnunciosSheets
+      : workbook.SheetNames.filter(
+          (name) => isMLWorkbookSheetVisible(workbook, name) && !isMLIgnoredSheetName(name)
+        );
+
+  const effectiveSheets =
+    sheetsToScan.length > 0
+      ? sheetsToScan
+      : workbook.SheetNames.filter((name) => !isMLIgnoredSheetName(name));
+
   let bestCandidate: MLHeaderCandidate | null = null;
   let firstNonEmptyRowHeaders: string[] = [];
   let hasAnyRow = false;
 
-  // Examina todas as abas (planilhas reais do ML às vezes têm aba de instruções antes da aba de anúncios)
-  for (const sheetName of workbook.SheetNames) {
+  for (const sheetName of effectiveSheets) {
     const ws = workbook.Sheets[sheetName];
     if (!ws) continue;
-    const rawRows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const rawRows = extractFullSheetRows(ws);
     if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
+
+    const row1Match = rawRows[0] ? matchMLHeaderRow(rawRows[0]) : null;
+    const hasRow1InternalIds = rawRows[0] ? isMLInternalIdentifierRow(rawRows[0]) : false;
 
     let nonEmptyRowsScanned = 0;
     for (let r = 0; r < rawRows.length && nonEmptyRowsScanned < 40; r++) {
@@ -1004,7 +1253,7 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
       if (!Array.isArray(row)) continue;
 
       const hasContent = row.some((cell) => normalizeHeaderText(cell) !== '');
-      if (!hasContent) continue; // Ignora linhas iniciais totalmente vazias antes do cabeçalho
+      if (!hasContent) continue;
 
       nonEmptyRowsScanned++;
       hasAnyRow = true;
@@ -1014,19 +1263,46 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
         firstNonEmptyRowHeaders = match.normalizedHeaders;
       }
 
+      // No template real do ML, Linha 1 tem os IDs internos (PRICE, TIERED_PRICING_PRICE_1..5, SHIPPING_*)
+      // e Linha 4 tem os nomes em português; os dados reais começam na Linha 7 (índice 6).
+      const isOfficialTemplatePtRow =
+        hasRow1InternalIds && r >= 1 && r <= 5 && match.requiredCount >= 2;
+      const effectiveCols =
+        isOfficialTemplatePtRow && row1Match
+          ? mergeMLColumnMaps(match.cols, row1Match.cols)
+          : match.cols;
+      const effectiveRequired =
+        (effectiveCols.sku !== -1 ? 1 : 0) +
+        (effectiveCols.preco !== -1 ||
+        effectiveCols.promo !== -1 ||
+        effectiveCols.tieredPrices.length > 0
+          ? 1
+          : 0);
+      const effectiveScore =
+        match.score +
+        (isOfficialTemplatePtRow ? 10 : 0) +
+        (normalizeHeaderText(sheetName) === 'anuncios' ? 6 : 0);
+
+      const dataStartRowIndex =
+        isOfficialTemplatePtRow ||
+        (normalizeHeaderText(sheetName) === 'anuncios' && r === 3 && rawRows.length > 6)
+          ? Math.max(r + 1, 6)
+          : r + 1;
+
       if (
         !bestCandidate ||
-        match.requiredCount > bestCandidate.requiredCount ||
-        (match.requiredCount === bestCandidate.requiredCount && match.score > bestCandidate.score)
+        effectiveRequired > bestCandidate.requiredCount ||
+        (effectiveRequired === bestCandidate.requiredCount && effectiveScore > bestCandidate.score)
       ) {
         bestCandidate = {
           sheetName,
           rawRows,
           headerRowIndex: r,
-          cols: match.cols,
+          dataStartRowIndex,
+          cols: effectiveCols,
           normalizedHeaders: match.normalizedHeaders,
-          score: match.score,
-          requiredCount: match.requiredCount,
+          score: effectiveScore,
+          requiredCount: effectiveRequired,
         };
       }
     }
@@ -1036,10 +1312,12 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
     return { rows: parsed, errors: ['A planilha do Mercado Livre está vazia.'] };
   }
 
-  const { cols, rawRows, headerRowIndex, normalizedHeaders } = bestCandidate;
+  const { cols, rawRows, dataStartRowIndex, normalizedHeaders } = bestCandidate;
   const missingRequired: string[] = [];
   if (cols.sku === -1) missingRequired.push('SKU');
-  if (cols.preco === -1 && cols.promo === -1) missingRequired.push('Preço');
+  if (cols.preco === -1 && cols.promo === -1 && cols.tieredPrices.length === 0) {
+    missingRequired.push('Preço');
+  }
 
   if (missingRequired.length > 0) {
     const foundCols =
@@ -1057,37 +1335,105 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
     };
   }
 
-  for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
+  for (let r = dataStartRowIndex; r < rawRows.length; r++) {
     const row = rawRows[r];
     if (!Array.isArray(row) || row.length === 0) continue;
 
     const skuOriginal = String(row[cols.sku] ?? '').trim();
     const skuNormalizado = normalizeSkuKey(skuOriginal);
+    if (
+      !skuNormalizado ||
+      skuNormalizado === '-' ||
+      skuNormalizado === 'SKU' ||
+      skuNormalizado === 'SELLER_SKU' ||
+      skuNormalizado === 'CODIGO (SKU)' ||
+      skuNormalizado === 'OBRIGATORIO' ||
+      skuNormalizado === 'OPCIONAL' ||
+      skuNormalizado === 'NAO EDITAVEL'
+    ) {
+      continue;
+    }
+
+    const rawPrecoComum = cols.preco !== -1 ? parseStrictPriceValue(row[cols.preco]) : null;
+    const precoComum = rawPrecoComum !== null && rawPrecoComum > 0 ? rawPrecoComum : 0;
+
+    const rawPrecoPromo = cols.promo !== -1 ? parseStrictPriceValue(row[cols.promo]) : null;
+    const precoPromocao = rawPrecoPromo !== null && rawPrecoPromo > 0 ? rawPrecoPromo : 0;
+
+    const precosAtacado = cols.tieredPrices
+      .map((colIdx) => parseStrictPriceValue(row[colIdx]))
+      .filter((val): val is number => val !== null && val > 0);
+
+    const validPrices = [precoComum, precoPromocao, ...precosAtacado].filter((v) => v > 0);
+    if (validPrices.length === 0) {
+      continue; // Ignora linhas sem nenhum preço numérico válido > 0
+    }
+
+    const precoFinalPlanilha = Math.min(...validPrices);
+    const precoAtacadoMinimo = precosAtacado.length > 0 ? Math.min(...precosAtacado) : 0;
+
+    let fontePreco: PriceSourceType = 'normal';
+    if (
+      precoAtacadoMinimo > 0 &&
+      precoAtacadoMinimo === precoFinalPlanilha &&
+      (precoComum <= 0 || precoAtacadoMinimo < precoComum) &&
+      (precoPromocao <= 0 || precoAtacadoMinimo <= precoPromocao)
+    ) {
+      fontePreco = 'atacado';
+    } else if (
+      precoPromocao > 0 &&
+      precoPromocao === precoFinalPlanilha &&
+      (precoComum <= 0 || precoPromocao < precoComum)
+    ) {
+      fontePreco = 'promocao';
+    } else if (precoComum <= 0 && precoAtacadoMinimo > 0 && precoAtacadoMinimo === precoFinalPlanilha) {
+      fontePreco = 'atacado';
+    } else if (precoComum <= 0 && precoPromocao > 0 && precoPromocao === precoFinalPlanilha) {
+      fontePreco = 'promocao';
+    }
+
     const titulo = cols.titulo !== -1 ? String(row[cols.titulo] ?? '').trim() : '';
-    const precoComum = cols.preco !== -1 ? Math.max(0, parseBrazilianNumber(row[cols.preco])) : 0;
-    const precoPromocao = cols.promo !== -1 ? Math.max(0, parseBrazilianNumber(row[cols.promo])) : 0;
-
-    if (!skuNormalizado && precoComum <= 0 && precoPromocao <= 0) continue;
-
     const tarifaPlanilhaPercent =
       cols.tarifa !== -1 ? parsePercentCell(row[cols.tarifa]) : undefined;
-
     const tipoAnuncio =
       cols.tipo !== -1 ? normalizeMLListingType(row[cols.tipo]) : undefined;
 
+    const alturaCm = cols.altura !== -1 ? parsePositiveMetric(row[cols.altura]) : 0;
+    const larguraCm = cols.largura !== -1 ? parsePositiveMetric(row[cols.largura]) : 0;
+    const profundidadeCm =
+      cols.profundidade !== -1 ? parsePositiveMetric(row[cols.profundidade]) : 0;
+    const pesoFisicoPlanilhaKg =
+      cols.pesoFisico !== -1 ? parsePositiveWeightKg(row[cols.pesoFisico]) : 0;
+
+    const pesoVolumetricoKg =
+      alturaCm > 0 && larguraCm > 0 && profundidadeCm > 0
+        ? (alturaCm * larguraCm * profundidadeCm) / 6000
+        : 0;
+
     parsed.push({
       skuNormalizado,
-      skuOriginal: skuOriginal || `ML-LINHA-${r + 1}`,
+      skuOriginal,
       titulo,
-      precoComum,
+      precoComum: precoComum > 0 ? precoComum : precoFinalPlanilha,
       precoPromocao,
+      precoAtacadoMinimo: precoAtacadoMinimo > 0 ? precoAtacadoMinimo : undefined,
+      precosAtacado: precosAtacado.length > 0 ? precosAtacado : undefined,
+      precoFinalPlanilha,
+      fontePreco,
       tarifaPlanilhaPercent,
       tipoAnuncio,
+      alturaCm: alturaCm > 0 ? alturaCm : undefined,
+      larguraCm: larguraCm > 0 ? larguraCm : undefined,
+      profundidadeCm: profundidadeCm > 0 ? profundidadeCm : undefined,
+      pesoFisicoPlanilhaKg: pesoFisicoPlanilhaKg > 0 ? pesoFisicoPlanilhaKg : undefined,
+      pesoVolumetricoKg: pesoVolumetricoKg > 0 ? pesoVolumetricoKg : undefined,
     });
   }
 
   if (parsed.length === 0) {
-    errors.push('Nenhum anúncio válido foi encontrado na planilha do Mercado Livre.');
+    errors.push(
+      'Nenhum anúncio válido com SKU e Preço numérico foi encontrado na aba "Anúncios" do Mercado Livre.'
+    );
   }
 
   return { rows: parsed, errors };
@@ -1396,6 +1742,8 @@ export function mergeMarketplaceWithBling(params: {
         precoComum: row.precoComum,
         precoPromocao: promoPrice,
         precoFinalVenda,
+        precoOriginalImportado: precoFinalVenda,
+        precoSimulado: false,
         emPromocao,
         precoCusto: bling ? bling.precoCusto : 0,
         estoqueFisico: bling ? bling.estoqueFisico : 0,
@@ -1423,6 +1771,8 @@ export function mergeMarketplaceWithBling(params: {
         precoComum: row.precoVarejo,
         precoPromocao: 0,
         precoFinalVenda: row.precoVarejo,
+        precoOriginalImportado: row.precoVarejo,
+        precoSimulado: false,
         emPromocao: false,
         precoCusto: bling ? bling.precoCusto : 0,
         estoqueFisico: bling ? bling.estoqueFisico : 0,
@@ -1437,12 +1787,26 @@ export function mergeMarketplaceWithBling(params: {
       const bling = row.skuNormalizado && blingMap ? blingMap.get(row.skuNormalizado) : undefined;
       const statusCruzamento: CruzamentoStatus = bling ? 'OK' : 'SEM_CUSTO_BLING';
 
-      const emPromocao = row.precoPromocao > 0;
-      const precoFinalVenda = emPromocao ? row.precoPromocao : row.precoComum;
+      const emPromocao = row.fontePreco === 'promocao';
+      const emAtacado = row.fontePreco === 'atacado';
+      const precoFinalVenda = row.precoFinalPlanilha;
 
-      const pesoBruto = bling ? bling.pesoBruto : 0;
-      const semPesoBling = pesoBruto < 0.001;
-      const pesoCalculoUsado = semPesoBling ? fallbackWeightKg : pesoBruto;
+      const pesoBrutoBling = bling ? bling.pesoBruto : 0;
+      const pesoFisicoPlanilha = row.pesoFisicoPlanilhaKg ?? 0;
+      const pesoFisicoBase = pesoBrutoBling >= 0.001 ? pesoBrutoBling : pesoFisicoPlanilha;
+      const pesoVolumetricoKg = row.pesoVolumetricoKg ?? 0;
+
+      // Regra Mercado Livre: quando peso volumétrico > 2 kg, aplica o maior entre físico e volumétrico;
+      // caso contrário (<= 2 kg), aplica o peso físico (com fallback para volumétrico apenas se físico estiver ausente).
+      const pesoConsiderado =
+        pesoVolumetricoKg > 2
+          ? Math.max(pesoFisicoBase, pesoVolumetricoKg)
+          : pesoFisicoBase >= 0.001
+          ? pesoFisicoBase
+          : pesoVolumetricoKg;
+
+      const semPesoBling = pesoConsiderado < 0.001;
+      const pesoCalculoUsado = semPesoBling ? fallbackWeightKg : pesoConsiderado;
 
       items.push({
         id: `ml-${index}-${row.skuNormalizado || 'SEM-SKU'}`,
@@ -1452,11 +1816,21 @@ export function mergeMarketplaceWithBling(params: {
         titulo: row.titulo || bling?.descricao || `Anúncio ${row.skuOriginal}`,
         precoComum: row.precoComum,
         precoPromocao: row.precoPromocao,
+        precoAtacadoMinimo: row.precoAtacadoMinimo,
+        fontePreco: row.fontePreco,
         precoFinalVenda,
+        precoOriginalImportado: precoFinalVenda,
+        precoSimulado: false,
         emPromocao,
+        emAtacado,
         precoCusto: bling ? bling.precoCusto : 0,
         estoqueFisico: bling ? bling.estoqueFisico : 0,
-        pesoBruto,
+        pesoBruto: pesoFisicoBase,
+        pesoFisicoPlanilha: pesoFisicoPlanilha > 0 ? pesoFisicoPlanilha : undefined,
+        alturaCm: row.alturaCm,
+        larguraCm: row.larguraCm,
+        profundidadeCm: row.profundidadeCm,
+        pesoVolumetricoKg: pesoVolumetricoKg > 0 ? pesoVolumetricoKg : undefined,
         pesoCalculoUsado,
         semPesoBling,
         statusCruzamento,
@@ -1805,46 +2179,171 @@ export function generateShopeePromoSampleWorkbook(): XLSX.WorkBook {
 }
 
 export function generateMLSampleWorkbook(): XLSX.WorkBook {
-  const data = [
-    {
-      'SKU': 'FONE-BT-TWS',
-      'Título': 'Fone Bluetooth Sem Fio TWS Alta Definição',
-      'Preço': 'R$ 99,90',
-      'Preço em promoção': 'R$ 84,90',
-      'Tipo de anúncio': 'Clássico',
-    },
-    {
-      'SKU': 'GARRAFA-INOX-1L',
-      'Título': 'Garrafa Térmica Inox 1 Litro Academia',
-      'Preço': 'R$ 109,90',
-      'Preço em promoção': '',
-      'Tipo de anúncio': 'Premium',
-    },
-    {
-      'SKU': 'MOCHILA-EXEC-01',
-      'Título': 'Mochila Executiva Impermeável Para Notebook',
-      'Preço': 'R$ 139,90',
-      'Preço em promoção': 'R$ 112,00',
-      'Tipo de anúncio': 'Premium',
-    },
-    {
-      'SKU': 'LUMINARIA-TOUCH',
-      'Título': 'Luminária LED Touch Mesa Escritório',
-      'Preço': 'R$ 49,90',
-      'Preço em promoção': '',
-      'Tipo de anúncio': 'Clássico',
-    },
-    {
-      'SKU': 'ML-SEM-BLING-99',
-      'Título': 'Adaptador HDMI 4K USB-C Hub',
-      'Preço': 'R$ 59,90',
-      'Preço em promoção': '',
-      'Tipo de anúncio': '',
-    },
+  // Simula a estrutura real exportada pelo Mercado Livre (abas "Ajuda" + "Anúncios",
+  // linha 1 com IDs internos, linha 4 com nomes em português, linhas 1-6 de cabeçalho/instrução e dados a partir da linha 7)
+  const helpSheet = XLSX.utils.aoa_to_sheet([
+    ['Ajuda - Edição massiva de anúncios Mercado Livre'],
+    ['Esta aba contém apenas instruções de preenchimento e deve ser ignorada na importação.'],
+    ['SKU', 'Preço', 'Preço em promoção'],
+    ['EXEMPLO-AJUDA', 999.99, 888.88],
+  ]);
+
+  // Colunas A..AF (32 colunas) alinhadas com o template real:
+  // A(0)=ITEM_ID, D(3)=TITLE, J(9)=PRICE, K(10)=SALE_PRICE,
+  // N(13)=TIERED_PRICING_PRICE_1, P(15)=TIERED_PRICING_PRICE_2, R(17)=TIERED_PRICING_PRICE_3,
+  // T(19)=TIERED_PRICING_PRICE_4, V(21)=TIERED_PRICING_PRICE_5, X(23)=SKU,
+  // Z(25)=LISTING_TYPE, AA(26)=FEE_PER_SALE, AC(28)=SHIPPING_HEIGHT, AD(29)=SHIPPING_WIDTH,
+  // AE(30)=SHIPPING_DEPTH, AF(31)=SHIPPING_WEIGHT
+  const row1InternalIds = [
+    'ITEM_ID', 'VARIATION_ID', 'STATUS', 'TITLE', 'DESCRIPTION', 'CATEGORY', 'CURRENCY', 'QUANTITY', 'CONDITION',
+    'PRICE', 'SALE_PRICE', 'TIERED_PRICING_MIN_QTY_1', 'TIERED_PRICING_MAX_QTY_1', 'TIERED_PRICING_PRICE_1',
+    'TIERED_PRICING_MIN_QTY_2', 'TIERED_PRICING_PRICE_2', 'TIERED_PRICING_MIN_QTY_3', 'TIERED_PRICING_PRICE_3',
+    'TIERED_PRICING_MIN_QTY_4', 'TIERED_PRICING_PRICE_4', 'TIERED_PRICING_MIN_QTY_5', 'TIERED_PRICING_PRICE_5',
+    'GTIN', 'SKU', 'CHANNEL', 'LISTING_TYPE', 'FEE_PER_SALE', 'SHIPPING_MODE',
+    'SHIPPING_HEIGHT', 'SHIPPING_WIDTH', 'SHIPPING_DEPTH', 'SHIPPING_WEIGHT',
   ];
-  const ws = XLSX.utils.json_to_sheet(data);
+
+  const row2Meta = new Array(32).fill('');
+  row2Meta[0] = 'Metadados da exportação Mercado Livre';
+
+  const row3Section = new Array(32).fill('');
+  row3Section[9] = 'Preços e Atacado';
+  row3Section[25] = 'Exposição e Tarifas';
+  row3Section[28] = 'Dimensões e Peso do Envio';
+
+  const row4PtHeaders = [
+    'Código do anúncio', 'Código da variação', 'Status', 'Título', 'Descrição', 'Categoria', 'Moeda', 'Estoque', 'Condição',
+    'Preço', 'Preço em promoção', 'Qtd mín. atacado 1', 'Qtd máx. atacado 1', 'Preço de cada unidade',
+    'Qtd mín. atacado 2', 'Preço de cada unidade', 'Qtd mín. atacado 3', 'Preço de cada unidade',
+    'Qtd mín. atacado 4', 'Preço de cada unidade', 'Qtd mín. atacado 5', 'Preço de cada unidade',
+    'Código universal', 'SKU', 'Canal', 'Tipo de anúncio', 'Tarifa de venda', 'Modo de envio',
+    'Altura (cm)', 'Largura (cm)', 'Profundidade (cm)', 'Peso físico (kg)',
+  ];
+
+  const row5Instructions = new Array(32).fill('Opcional');
+  row5Instructions[3] = 'Obrigatório';
+  row5Instructions[9] = 'Obrigatório';
+  row5Instructions[23] = 'Código interno (SKU)';
+  row5Instructions[26] = 'Percentual ou "-" para padrão';
+
+  const row6HelpHint = new Array(32).fill('');
+  row6HelpHint[9] = 'Não inclua símbolos de moeda';
+  row6HelpHint[28] = 'Medidas em cm para cálculo de peso volumétrico';
+
+  const makeMLRow = (cfg: {
+    itemId: string;
+    titulo: string;
+    preco: number | string;
+    promo?: number | string;
+    atacado?: (number | string)[];
+    sku: string;
+    tipo?: string;
+    tarifa?: number | string;
+    altura?: number | string;
+    largura?: number | string;
+    profundidade?: number | string;
+    pesoFisico?: number | string;
+  }) => {
+    const r: (string | number)[] = new Array(32).fill('-');
+    r[0] = cfg.itemId;
+    r[2] = 'Ativo';
+    r[3] = cfg.titulo;
+    r[9] = cfg.preco;
+    r[10] = cfg.promo ?? '-';
+    const tierCols = [13, 15, 17, 19, 21];
+    (cfg.atacado ?? []).forEach((val, idx) => {
+      if (tierCols[idx] !== undefined) r[tierCols[idx]] = val;
+    });
+    r[23] = cfg.sku;
+    r[25] = cfg.tipo ?? '-';
+    r[26] = cfg.tarifa ?? '-';
+    r[28] = cfg.altura ?? '-';
+    r[29] = cfg.largura ?? '-';
+    r[30] = cfg.profundidade ?? '-';
+    r[31] = cfg.pesoFisico ?? '-';
+    return r;
+  };
+
+  const dataRows = [
+    makeMLRow({
+      itemId: 'MLB4001001',
+      titulo: 'Fone Bluetooth Sem Fio TWS Alta Definição',
+      preco: 99.9,
+      promo: 84.9,
+      sku: 'FONE-BT-TWS',
+      tipo: 'Clássico',
+      tarifa: '-', // fallback para Clássico configurado
+      altura: 18,
+      largura: 12,
+      profundidade: 6, // vol = 0.216 kg <= 2 -> usa peso físico Bling (0.250 kg)
+      pesoFisico: 0.25,
+    }),
+    makeMLRow({
+      itemId: 'MLB4001002',
+      titulo: 'Garrafa Térmica Inox 1 Litro Academia',
+      preco: 109.9,
+      promo: 99.9,
+      atacado: [89.9, 79.9], // menor preço = 79.90 (atacado)
+      sku: 'GARRAFA-INOX-1L',
+      tipo: 'Premium',
+      tarifa: '14%', // tarifa explícita da planilha
+      altura: 26,
+      largura: 10,
+      profundidade: 10, // vol = 0.433 kg <= 2 -> usa físico Bling (0.650 kg)
+      pesoFisico: 0.65,
+    }),
+    makeMLRow({
+      itemId: 'MLB4001003',
+      titulo: 'Mochila Executiva Impermeável Para Notebook',
+      preco: 139.9,
+      promo: 112.0,
+      sku: 'MOCHILA-EXEC-01',
+      tipo: 'Premium',
+      tarifa: 0, // zerado -> fallback para Premium configurado
+      altura: 45,
+      largura: 35,
+      profundidade: 20, // vol = 31500 / 6000 = 5.250 kg (> 2 kg e > 1.250 kg físico -> aplica 5.250 kg!)
+      pesoFisico: 1.25,
+    }),
+    makeMLRow({
+      itemId: 'MLB4001004',
+      titulo: 'Luminária LED Touch Mesa Escritório',
+      preco: 49.9,
+      sku: 'LUMINARIA-TOUCH',
+      tipo: 'Clássico',
+      tarifa: '-',
+      altura: 20,
+      largura: 15,
+      profundidade: 10, // vol = 0.500 kg <= 2 -> usa físico (0.420 kg)
+      pesoFisico: 0.42,
+    }),
+    makeMLRow({
+      itemId: 'MLB4001005',
+      titulo: 'Adaptador HDMI 4K USB-C Hub',
+      preco: 59.9,
+      sku: 'ML-SEM-BLING-99',
+      tipo: 'Clássico',
+      tarifa: 0.12, // decimal 0.12 -> 12%
+      altura: 15,
+      largura: 15,
+      profundidade: 10, // vol = 0.375 kg
+      pesoFisico: 0.35, // usado pois Bling não possui este SKU
+    }),
+  ];
+
+  const anunciosSheet = XLSX.utils.aoa_to_sheet([
+    row1InternalIds,
+    row2Meta,
+    row3Section,
+    row4PtHeaders,
+    row5Instructions,
+    row6HelpHint,
+    ...dataRows,
+  ]);
+
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Mercado Livre');
+  XLSX.utils.book_append_sheet(wb, helpSheet, 'Ajuda');
+  XLSX.utils.book_append_sheet(wb, anunciosSheet, 'Anúncios');
   return wb;
 }
 
@@ -1897,5 +2396,63 @@ export function generateTikTokSampleWorkbook(): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Template');
   return wb;
+}
+
+export type BatchSortField = 'none' | 'sku' | 'titulo' | 'preco' | 'custo' | 'lucro' | 'margem';
+export type BatchSortDirection = 'asc' | 'desc';
+
+export function compareAuditedBatchItems(
+  a: AuditedBatchItem,
+  b: AuditedBatchItem,
+  field: Exclude<BatchSortField, 'none'>,
+  direction: BatchSortDirection
+): number {
+  let diff = 0;
+  if (field === 'sku') diff = a.sku.localeCompare(b.sku);
+  else if (field === 'titulo') diff = a.titulo.localeCompare(b.titulo);
+  else if (field === 'preco') diff = a.precoFinalVenda - b.precoFinalVenda;
+  else if (field === 'custo') diff = a.precoCusto - b.precoCusto;
+  else if (field === 'lucro') diff = a.lucroBruto - b.lucroBruto;
+  else if (field === 'margem') diff = a.margemRealPercent - b.margemRealPercent;
+  return direction === 'asc' ? diff : -diff;
+}
+
+export function computeSortedBatchIds(
+  items: AuditedBatchItem[],
+  field: BatchSortField,
+  direction: BatchSortDirection
+): string[] | null {
+  if (field === 'none') return null;
+  return [...items]
+    .sort((a, b) => compareAuditedBatchItems(a, b, field, direction))
+    .map((it) => it.id);
+}
+
+export function applyFrozenBatchOrder(
+  items: AuditedBatchItem[],
+  orderedIds: string[] | null
+): AuditedBatchItem[] {
+  if (!orderedIds || orderedIds.length === 0) return items;
+  const rankMap = new Map<string, number>();
+  orderedIds.forEach((id, index) => rankMap.set(id, index));
+  return [...items].sort((a, b) => {
+    const rankA = rankMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+    const rankB = rankMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+    return rankA - rankB;
+  });
+}
+
+export function isBatchSortPendingUpdate(
+  displayedItems: AuditedBatchItem[],
+  field: BatchSortField,
+  direction: BatchSortDirection
+): boolean {
+  if (field === 'none' || displayedItems.length < 2) return false;
+  for (let i = 0; i < displayedItems.length - 1; i++) {
+    if (compareAuditedBatchItems(displayedItems[i], displayedItems[i + 1], field, direction) > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 

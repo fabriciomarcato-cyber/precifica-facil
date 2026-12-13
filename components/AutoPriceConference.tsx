@@ -41,6 +41,7 @@ import {
   Sliders,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 
 interface AutoPriceConferenceProps {
@@ -1267,14 +1268,25 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
           <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             {/* Busca */}
             <div className="relative flex-1 min-w-[220px]">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Buscar por SKU, ID Marketplace (MLB/ID) ou título..."
-                className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="w-full h-9 pl-9 pr-8 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  aria-label="Limpar busca"
+                  title="Limpar busca"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             {/* Filtro rápido de atenção & status */}

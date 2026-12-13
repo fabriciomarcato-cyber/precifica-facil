@@ -8,28 +8,36 @@ import {
   AuditedBatchItem,
   AuditBatchParams,
   BatchChannel,
+  BatchSortDirection,
+  BatchSortField,
   BlingProductRecord,
   MLListingType,
   MercadoLivreSheetRow,
   ShopeeCommonRow,
   TikTokShopSheetRow,
+  applyFrozenBatchOrder,
   auditMergedItem,
+  computeSortedBatchIds,
   generateBlingSampleWorkbook,
   generateMLSampleWorkbook,
   generateShopeeCommonSampleWorkbook,
   generateShopeePromoSampleWorkbook,
   generateTikTokSampleWorkbook,
+  isBatchSortPendingUpdate,
   mergeMarketplaceWithBling,
   parseBlingWorkbook,
   parseBrazilianNumber,
   parseMercadoLivreSheetWorkbook,
   parseShopeeCommonWorkbook,
   parseShopeePromoWorkbook,
+  parseStrictPriceValue,
   parseTikTokShopWorkbook,
 } from '../lib/mergeMarketplaceData';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   CheckCircle2,
   ChevronDown,
@@ -37,9 +45,9 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
-  Layers,
   PackageCheck,
   PackageX,
+  RotateCcw,
   Search,
   Sliders,
   Tag,
@@ -59,8 +67,6 @@ type AuditFilter =
   | 'prejuizo'
   | 'alerta'
   | 'saudavel';
-
-type SortField = 'none' | 'sku' | 'titulo' | 'preco' | 'custo' | 'lucro' | 'margem';
 
 export default function BatchConference({
   settings,
@@ -100,6 +106,10 @@ export default function BatchConference({
   // Ajustes manuais pontuais de custo por linha (chave = skuNormalizado ou item.id)
   const [manualCostOverrides, setManualCostOverrides] = useState<Record<string, number>>({});
   const [costBuffers, setCostBuffers] = useState<Record<string, string>>({});
+
+  // Simulação inline de Preço Final por linha (chave = item.id)
+  const [simulatedPriceOverrides, setSimulatedPriceOverrides] = useState<Record<string, number>>({});
+  const [priceBuffers, setPriceBuffers] = useState<Record<string, string>>({});
 
   // Parâmetros de cálculo editáveis (sincronizados com as configurações globais)
   const [taxPercent, setTaxPercent] = useState<number>(settings.simplesNacional);
@@ -155,9 +165,14 @@ export default function BatchConference({
   // Filtros, ordenação e paginação
   const [auditFilter, setAuditFilter] = useState<AuditFilter>('all');
   const [onlyInStock, setOnlyInStock] = useState<boolean>(false);
+  const [onlySimulated, setOnlySimulated] = useState<boolean>(false);
   const [searchTerm, setSearchTerm] = useState<string>('');
-  const [sortField, setSortField] = useState<SortField>('none');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+  const [sortConfig, setSortConfig] = useState<{
+    field: BatchSortField;
+    direction: BatchSortDirection;
+    trigger: number;
+  }>({ field: 'none', direction: 'asc', trigger: 0 });
+  const [orderedIds, setOrderedIds] = useState<string[] | null>(null);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(25);
@@ -172,6 +187,7 @@ export default function BatchConference({
   const shopeePromoInputRef = useRef<HTMLInputElement>(null);
   const mlInputRef = useRef<HTMLInputElement>(null);
   const tiktokInputRef = useRef<HTMLInputElement>(null);
+  const skipBlurCommitRef = useRef<Record<string, boolean>>({});
 
   const showFeedbackSuccess = (msg: string) => {
     setErrorMsg('');
@@ -259,6 +275,24 @@ export default function BatchConference({
     });
   };
 
+  const clearChannelPriceSimulations = (channel: BatchChannel) => {
+    const prefix = `${channel === 'mercadolivre' ? 'ml' : channel}-`;
+    setSimulatedPriceOverrides((prev) => {
+      const next: Record<string, number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+    setPriceBuffers((prev) => {
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+  };
+
   // Upload 2A: Preço Comum Shopee
   const handleShopeeCommonUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -269,6 +303,7 @@ export default function BatchConference({
         showFeedbackError(errors.join(' '));
       } else {
         setShopeeCommonData({ fileName: file.name, rows });
+        clearChannelPriceSimulations('shopee');
         setCurrentPage(1);
         showFeedbackSuccess(
           `Planilha de Preço Comum Shopee "${file.name}" carregada (${rows.length} anúncios).`
@@ -292,6 +327,7 @@ export default function BatchConference({
           promoMap: result.promoMap,
           totalRows: result.totalRows,
         });
+        clearChannelPriceSimulations('shopee');
         setCurrentPage(1);
         showFeedbackSuccess(
           `Promoção Shopee "${file.name}" aplicada (${result.promoMap.size} SKUs com preço promocional).`
@@ -311,6 +347,7 @@ export default function BatchConference({
         showFeedbackError(errors.join(' '));
       } else {
         setMlSheetData({ fileName: file.name, rows });
+        clearChannelPriceSimulations('mercadolivre');
         setCurrentPage(1);
         showFeedbackSuccess(
           `Planilha Mercado Livre "${file.name}" carregada (${rows.length} anúncios).`
@@ -330,6 +367,7 @@ export default function BatchConference({
         showFeedbackError(errors.join(' '));
       } else {
         setTiktokSheetData({ fileName: file.name, rows });
+        clearChannelPriceSimulations('tiktok');
         setCurrentPage(1);
         showFeedbackSuccess(
           `Planilha TikTok Shop "${file.name}" carregada (${rows.length} anúncios válidos).`
@@ -371,13 +409,15 @@ export default function BatchConference({
       const { rows } = parseMercadoLivreSheetWorkbook(mlWb);
       setMlSheetData({ fileName: 'Exemplo_Mercado_Livre.xlsx', rows });
       showFeedbackSuccess(
-        'Exemplo Mercado Livre + Bling carregado: 5 anúncios (2 em promoção, peso do Bling integrado e 1 alerta SEM_CUSTO_BLING).'
+        'Exemplo Mercado Livre + Bling carregado: aba "Anúncios" a partir da linha 7 (promoção, atacado, peso volumétrico e tarifa de venda).'
       );
     }
     setManualCostOverrides({});
     setCostBuffers({});
+    clearChannelPriceSimulations(selectedChannel);
     setAuditFilter('all');
     setOnlyInStock(false);
+    setOnlySimulated(false);
     setCurrentPage(1);
   };
 
@@ -434,20 +474,44 @@ export default function BatchConference({
     return mergedItems.map((item) => {
       const overrideKey = item.skuNormalizado || item.id;
       const customCost = manualCostOverrides[overrideKey];
-      const itemWithCost =
-        customCost !== undefined ? { ...item, precoCusto: customCost } : item;
-      return auditMergedItem(itemWithCost, settings, auditParams);
+      const originalPrice = item.precoOriginalImportado ?? item.precoFinalVenda;
+      const simulatedPrice = simulatedPriceOverrides[item.id];
+      const isSimulated =
+        simulatedPrice !== undefined &&
+        simulatedPrice > 0 &&
+        Math.abs(simulatedPrice - originalPrice) >= 0.005;
+
+      const itemWithOverrides = {
+        ...item,
+        ...(customCost !== undefined ? { precoCusto: customCost } : {}),
+        precoOriginalImportado: originalPrice,
+        precoSimulado: isSimulated,
+        ...(isSimulated ? { precoFinalVenda: simulatedPrice } : {}),
+      };
+      return auditMergedItem(itemWithOverrides, settings, auditParams);
     });
-  }, [mergedItems, manualCostOverrides, settings, auditParams]);
+  }, [mergedItems, manualCostOverrides, simulatedPriceOverrides, settings, auditParams]);
+
+  const auditedItemsRef = useRef<AuditedBatchItem[]>(auditedItems);
+  auditedItemsRef.current = auditedItems;
+
+  // Atualiza o snapshot de ordenação apenas quando novos dados/planilhas são carregados,
+  // ao trocar de canal, ou quando o usuário clica no cabeçalho / botão Reordenar.
+  useEffect(() => {
+    setOrderedIds(
+      computeSortedBatchIds(auditedItemsRef.current, sortConfig.field, sortConfig.direction)
+    );
+  }, [mergedItems, sortConfig]);
 
   // KPIs de auditoria (considera filtro de estoque quando ativo)
   const kpiStats = useMemo(() => {
     const emEstoque = auditedItems.filter((i) => i.estoqueFisico > 0).length;
+    const totalSimulados = auditedItems.filter((i) => i.precoSimulado).length;
     const scoped = onlyInStock
       ? auditedItems.filter((i) => i.estoqueFisico > 0)
       : auditedItems;
     const total = scoped.length;
-    const emPromocao = scoped.filter((i) => i.emPromocao).length;
+    const emPromocao = scoped.filter((i) => i.emPromocao || i.emAtacado).length;
     const semCustoBling = scoped.filter((i) => i.statusCruzamento === 'SEM_CUSTO_BLING').length;
     const prejuizo = scoped.filter((i) => i.statusMargem === 'prejuizo').length;
     const alerta = scoped.filter((i) => i.statusMargem === 'alerta').length;
@@ -455,10 +519,26 @@ export default function BatchConference({
     const margemMedia =
       total > 0 ? scoped.reduce((acc, it) => acc + it.margemRealPercent, 0) / total : 0;
 
-    return { total, emEstoque, emPromocao, semCustoBling, prejuizo, alerta, saudavel, margemMedia };
+    return {
+      total,
+      emEstoque,
+      totalSimulados,
+      emPromocao,
+      semCustoBling,
+      prejuizo,
+      alerta,
+      saudavel,
+      margemMedia,
+    };
   }, [auditedItems, onlyInStock]);
 
-  // Filtragem e ordenação
+  useEffect(() => {
+    if (onlySimulated && kpiStats.totalSimulados === 0) {
+      setOnlySimulated(false);
+    }
+  }, [onlySimulated, kpiStats.totalSimulados]);
+
+  // Filtragem e aplicação da ordenação congelada (não reordena sozinho ao editar preço/custo)
   const filteredAndSortedItems = useMemo(() => {
     let list = [...auditedItems];
 
@@ -466,10 +546,14 @@ export default function BatchConference({
       list = list.filter((i) => i.estoqueFisico > 0);
     }
 
+    if (onlySimulated) {
+      list = list.filter((i) => i.precoSimulado);
+    }
+
     if (auditFilter === 'sem_custo') {
       list = list.filter((i) => i.statusCruzamento === 'SEM_CUSTO_BLING');
     } else if (auditFilter === 'promocao') {
-      list = list.filter((i) => i.emPromocao);
+      list = list.filter((i) => i.emPromocao || i.emAtacado);
     } else if (auditFilter === 'prejuizo') {
       list = list.filter((i) => i.statusMargem === 'prejuizo');
     } else if (auditFilter === 'alerta') {
@@ -487,21 +571,22 @@ export default function BatchConference({
       );
     }
 
-    if (sortField !== 'none') {
-      list.sort((a, b) => {
-        let diff = 0;
-        if (sortField === 'sku') diff = a.sku.localeCompare(b.sku);
-        else if (sortField === 'titulo') diff = a.titulo.localeCompare(b.titulo);
-        else if (sortField === 'preco') diff = a.precoFinalVenda - b.precoFinalVenda;
-        else if (sortField === 'custo') diff = a.precoCusto - b.precoCusto;
-        else if (sortField === 'lucro') diff = a.lucroBruto - b.lucroBruto;
-        else if (sortField === 'margem') diff = a.margemRealPercent - b.margemRealPercent;
-        return sortDirection === 'asc' ? diff : -diff;
-      });
-    }
+    return sortConfig.field !== 'none' ? applyFrozenBatchOrder(list, orderedIds) : list;
+  }, [
+    auditedItems,
+    onlyInStock,
+    onlySimulated,
+    auditFilter,
+    searchTerm,
+    sortConfig.field,
+    orderedIds,
+  ]);
 
-    return list;
-  }, [auditedItems, onlyInStock, auditFilter, searchTerm, sortField, sortDirection]);
+  const isOrderPendingUpdate = useMemo(
+    () =>
+      isBatchSortPendingUpdate(filteredAndSortedItems, sortConfig.field, sortConfig.direction),
+    [filteredAndSortedItems, sortConfig.field, sortConfig.direction]
+  );
 
   const totalPages = Math.max(1, Math.ceil(filteredAndSortedItems.length / pageSize));
   const paginatedItems = useMemo(() => {
@@ -509,17 +594,39 @@ export default function BatchConference({
     return filteredAndSortedItems.slice(start, start + pageSize);
   }, [filteredAndSortedItems, currentPage, pageSize]);
 
-  const toggleSort = (field: Exclude<SortField, 'none'>) => {
-    if (sortField === field) {
-      if (sortDirection === 'asc') setSortDirection('desc');
-      else {
-        setSortField('none');
-        setSortDirection('asc');
+  const toggleSort = (field: Exclude<BatchSortField, 'none'>) => {
+    setSortConfig((prev) => {
+      if (prev.field === field) {
+        if (prev.direction === 'asc') {
+          return { field, direction: 'desc', trigger: prev.trigger + 1 };
+        }
+        return { field: 'none', direction: 'asc', trigger: prev.trigger + 1 };
       }
-    } else {
-      setSortField(field);
-      setSortDirection('asc');
+      return { field, direction: 'asc', trigger: prev.trigger + 1 };
+    });
+  };
+
+  const handleReapplySort = () => {
+    if (sortConfig.field === 'none') return;
+    setSortConfig((prev) => ({ ...prev, trigger: prev.trigger + 1 }));
+  };
+
+  const renderSortIcon = (field: Exclude<BatchSortField, 'none'>) => {
+    if (sortConfig.field !== field) {
+      return <ArrowUpDown className="w-3 h-3 opacity-60 shrink-0" />;
     }
+    const ArrowIcon = sortConfig.direction === 'asc' ? ArrowUp : ArrowDown;
+    return (
+      <span className="inline-flex items-center gap-1 shrink-0">
+        <ArrowIcon className="w-3 h-3" />
+        {isOrderPendingUpdate && (
+          <span
+            className="w-1.5 h-1.5 rounded-full bg-amber-500"
+            title="Ordem pendente de atualização após edição — clique no cabeçalho ou em Reordenar"
+          />
+        )}
+      </span>
+    );
   };
 
   // Edição pontual de custo na tabela (útil para corrigir SKU SEM_CUSTO_BLING)
@@ -534,6 +641,72 @@ export default function BatchConference({
     setCostBuffers((prev) => ({ ...prev, [key]: val }));
     const parsed = Math.max(0, parseBrazilianNumber(val));
     setManualCostOverrides((prev) => ({ ...prev, [key]: parsed }));
+  };
+
+  // Simulação pontual de Preço Final na tabela (confirma com Enter ou onBlur)
+  const getPriceInputValue = (item: AuditedBatchItem): string => {
+    if (priceBuffers[item.id] !== undefined) return priceBuffers[item.id];
+    return item.precoFinalVenda > 0 ? item.precoFinalVenda.toFixed(2).replace('.', ',') : '';
+  };
+
+  const handlePriceInputChange = (item: AuditedBatchItem, val: string) => {
+    setPriceBuffers((prev) => ({ ...prev, [item.id]: val }));
+  };
+
+  const clearPriceBuffer = (itemId: string) => {
+    setPriceBuffers((prev) => {
+      if (prev[itemId] === undefined) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+  };
+
+  const commitSimulatedPrice = (item: AuditedBatchItem, rawValue?: string) => {
+    const raw = rawValue !== undefined ? rawValue : priceBuffers[item.id];
+    if (raw === undefined) return;
+
+    const trimmed = raw.trim();
+    const originalPrice = item.precoOriginalImportado ?? item.precoFinalVenda;
+    clearPriceBuffer(item.id);
+
+    if (!trimmed) {
+      return;
+    }
+
+    const parsedStrict = parseStrictPriceValue(trimmed);
+    const parsed = parsedStrict !== null ? parsedStrict : parseBrazilianNumber(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return;
+    }
+
+    const rounded = Math.round(parsed * 100) / 100;
+    if (Math.abs(rounded - originalPrice) < 0.005) {
+      setSimulatedPriceOverrides((prev) => {
+        if (prev[item.id] === undefined) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    } else {
+      setSimulatedPriceOverrides((prev) => ({ ...prev, [item.id]: rounded }));
+    }
+  };
+
+  const handleRestoreSimulatedPrice = (item: AuditedBatchItem) => {
+    clearPriceBuffer(item.id);
+    setSimulatedPriceOverrides((prev) => {
+      if (prev[item.id] === undefined) return prev;
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+  };
+
+  const handleRestoreAllSimulatedPrices = () => {
+    clearChannelPriceSimulations(selectedChannel);
+    setOnlySimulated(false);
+    setCurrentPage(1);
   };
 
   const getChannelDisplayLabel = (channel: BatchChannel): string => {
@@ -562,13 +735,29 @@ export default function BatchConference({
             : 'Clássico'
           : '-',
       'Status Cruzamento': it.statusCruzamento,
+      'Fonte Preço': it.precoSimulado
+        ? 'Simulado'
+        : it.fontePreco === 'atacado'
+        ? 'Atacado'
+        : it.fontePreco === 'promocao' || it.emPromocao
+        ? 'Promoção'
+        : 'Normal',
+      'Preço Simulado': it.precoSimulado ? 'Sim' : 'Não',
+      'Preço Original Importado (R$)': it.precoOriginalImportado ?? it.precoFinalVenda,
       'Em Promoção': it.emPromocao ? 'Sim' : 'Não',
       'Preço Comum (R$)': it.precoComum,
-      'Preço Promoção (R$)': it.emPromocao ? it.precoPromocao : '',
+      'Preço Promoção (R$)': it.precoPromocao > 0 ? it.precoPromocao : '',
+      'Menor Preço Atacado (R$)':
+        it.precoAtacadoMinimo && it.precoAtacadoMinimo > 0 ? it.precoAtacadoMinimo : '',
       'Preço Final Venda (R$)': it.precoFinalVenda,
       'Custo Bling (R$)': it.precoCusto,
       'Estoque Físico': it.estoqueFisico,
       'Peso Bruto (kg)': it.pesoBruto,
+      'Peso Volumétrico (kg)':
+        it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
+          ? Number(it.pesoVolumetricoKg.toFixed(3))
+          : '',
+      'Peso Considerado Frete (kg)': Number(it.pesoCalculoUsado.toFixed(3)),
       'Comissão (%)': it.comissaoPercent,
       'Comissão Base (%)': it.comissaoBasePercent ?? it.comissaoPercent,
       'Comissão Afiliado (%)': it.comissaoAfiliadoPercent ?? 0,
@@ -610,12 +799,28 @@ export default function BatchConference({
             : 'Classico'
           : '-',
       Status_Cruzamento: it.statusCruzamento,
+      Fonte_Preco: it.precoSimulado
+        ? 'Simulado'
+        : it.fontePreco === 'atacado'
+        ? 'Atacado'
+        : it.fontePreco === 'promocao' || it.emPromocao
+        ? 'Promocao'
+        : 'Normal',
+      Preco_Simulado: it.precoSimulado ? 'Sim' : 'Nao',
+      Preco_Original_Importado: it.precoOriginalImportado ?? it.precoFinalVenda,
       Em_Promocao: it.emPromocao ? 'Sim' : 'Nao',
       Preco_Comum: it.precoComum,
+      Preco_Atacado_Minimo:
+        it.precoAtacadoMinimo && it.precoAtacadoMinimo > 0 ? it.precoAtacadoMinimo : '',
       Preco_Final_Venda: it.precoFinalVenda,
       Custo_Bling: it.precoCusto,
       Estoque_Fisico: it.estoqueFisico,
       Peso_Bruto_kg: it.pesoBruto,
+      Peso_Volumetrico_kg:
+        it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
+          ? Number(it.pesoVolumetricoKg.toFixed(3))
+          : '',
+      Peso_Considerado_Frete_kg: Number(it.pesoCalculoUsado.toFixed(3)),
       Comissao_Total_Pct: it.comissaoPercent,
       Comissao_Base_Pct: it.comissaoBasePercent ?? it.comissaoPercent,
       Comissao_Afiliado_Pct: it.comissaoAfiliadoPercent ?? 0,
@@ -647,6 +852,7 @@ export default function BatchConference({
     const doc = new jsPDF({ orientation: 'landscape' });
     const now = new Date();
     const channelLabel = getChannelDisplayLabel(selectedChannel);
+    const simulatedInExport = filteredAndSortedItems.filter((it) => it.precoSimulado).length;
 
     doc.setFontSize(15);
     doc.setTextColor(15, 23, 42);
@@ -654,15 +860,19 @@ export default function BatchConference({
 
     doc.setFontSize(9);
     doc.setTextColor(100);
-    const extraInfo =
-      selectedChannel === 'tiktok' ? ` | Afiliado TikTok: ${tiktokAffiliateCommission}%` : '';
+    const extraInfo = [
+      selectedChannel === 'tiktok' ? `Afiliado TikTok: ${tiktokAffiliateCommission}%` : '',
+      simulatedInExport > 0 ? `Preços Simulados: ${simulatedInExport}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
     doc.text(
       `Gerado em ${now.toLocaleDateString('pt-BR')} às ${now.toLocaleTimeString('pt-BR', {
         hour: '2-digit',
         minute: '2-digit',
-      })} | Simples: ${taxPercent}% | Margem Meta: ${targetMarginPercent}%${extraInfo} | Itens: ${
-        filteredAndSortedItems.length
-      }`,
+      })} | Simples: ${taxPercent}% | Margem Meta: ${targetMarginPercent}%${
+        extraInfo ? ` | ${extraInfo}` : ''
+      } | Itens: ${filteredAndSortedItems.length}`,
       14,
       25
     );
@@ -673,9 +883,9 @@ export default function BatchConference({
         'Produto',
         'Cruzamento',
         'Preço Final',
-        'Promo',
+        'Origem',
         'Custo Bling',
-        'Peso (kg)',
+        'Peso / Vol.',
         'Comissão',
         'Frete/Taxa',
         'Lucro',
@@ -688,10 +898,20 @@ export default function BatchConference({
       it.sku,
       it.titulo.length > 26 ? `${it.titulo.slice(0, 26)}...` : it.titulo,
       it.statusCruzamento,
-      formatCurrency(it.precoFinalVenda),
-      it.emPromocao ? 'Sim' : 'Não',
+      it.precoSimulado
+        ? `${formatCurrency(it.precoFinalVenda)} *`
+        : formatCurrency(it.precoFinalVenda),
+      it.precoSimulado
+        ? 'Simulado'
+        : it.fontePreco === 'atacado'
+        ? 'Atacado'
+        : it.emPromocao
+        ? 'Promo'
+        : 'Normal',
       formatCurrency(it.precoCusto),
-      `${it.pesoBruto.toFixed(3)}`,
+      it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
+        ? `${it.pesoCalculoUsado.toFixed(3)} (V:${it.pesoVolumetricoKg.toFixed(2)})`
+        : `${it.pesoCalculoUsado.toFixed(3)}`,
       formatCurrency(it.comissaoValor),
       formatCurrency(it.freteTaxaValor),
       formatCurrency(it.lucroBruto),
@@ -741,8 +961,10 @@ export default function BatchConference({
     }
     setManualCostOverrides({});
     setCostBuffers({});
+    clearChannelPriceSimulations(selectedChannel);
     setAuditFilter('all');
     setOnlyInStock(false);
+    setOnlySimulated(false);
     setCurrentPage(1);
   };
 
@@ -781,6 +1003,7 @@ export default function BatchConference({
               onClick={() => {
                 setSelectedChannel('shopee');
                 setAuditFilter('all');
+                setOnlySimulated(false);
                 setCurrentPage(1);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -799,6 +1022,7 @@ export default function BatchConference({
               onClick={() => {
                 setSelectedChannel('mercadolivre');
                 setAuditFilter('all');
+                setOnlySimulated(false);
                 setCurrentPage(1);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -817,6 +1041,7 @@ export default function BatchConference({
               onClick={() => {
                 setSelectedChannel('tiktok');
                 setAuditFilter('all');
+                setOnlySimulated(false);
                 setCurrentPage(1);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -1116,9 +1341,10 @@ export default function BatchConference({
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mt-1">
-                  Colunas: <strong>SKU</strong>, Título, <strong>Preço</strong>,{' '}
-                  <strong>Preço em promoção</strong> e <strong>Tipo de anúncio</strong>{' '}
-                  (Clássico/Premium). Frete calculado pelo Peso bruto do Bling.
+                  Lê a aba <strong>Anúncios</strong> (linha 7+): menor preço entre{' '}
+                  <strong>Normal</strong>, <strong>Promoção</strong> e <strong>Atacado</strong>,{' '}
+                  <strong>Tarifa de venda</strong> (fallback Clássico/Premium) e{' '}
+                  <strong>Peso volumétrico</strong> ((A×L×P)÷6000).
                 </p>
               </div>
 
@@ -1277,7 +1503,9 @@ export default function BatchConference({
                     : ''}
                 </span>
               ) : (
-                <span>Tabela oficial ML 2026 (Peso bruto Bling + faixa de preço)</span>
+                <span>
+                  Tabela oficial ML 2026 (maior peso entre físico Bling/planilha e volumétrico quando &gt; 2 kg)
+                </span>
               )}
             </div>
           </div>
@@ -1309,7 +1537,7 @@ export default function BatchConference({
       </div>
 
       {/* Resumo Rápido + Tabela Auditada */}
-      {auditedItems.length > 0 ? (
+      {auditedItems.length > 0 && (
         <div className="p-6 space-y-5">
           {/* Resumo Rápido Pós-Cruzamento */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -1348,7 +1576,7 @@ export default function BatchConference({
               }`}
             >
               <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">
-                Em Promoção
+                {isML ? 'Promo / Atacado' : 'Em Promoção'}
               </span>
               <p className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
                 {kpiStats.emPromocao}
@@ -1440,7 +1668,7 @@ export default function BatchConference({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
               <div className="relative flex-1 min-w-[210px]">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
                 <input
                   type="text"
                   value={searchTerm}
@@ -1449,8 +1677,22 @@ export default function BatchConference({
                     setCurrentPage(1);
                   }}
                   placeholder="Buscar por SKU ou nome do produto..."
-                  className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full h-9 pl-9 pr-8 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchTerm('');
+                      setCurrentPage(1);
+                    }}
+                    aria-label="Limpar busca"
+                    title="Limpar busca"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
               <button
@@ -1479,6 +1721,46 @@ export default function BatchConference({
                   {kpiStats.emEstoque}
                 </span>
               </button>
+
+              {kpiStats.totalSimulados > 0 && (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={onlySimulated}
+                    onClick={() => {
+                      setOnlySimulated((prev) => !prev);
+                      setCurrentPage(1);
+                    }}
+                    className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                      onlySimulated
+                        ? 'bg-violet-600 text-white border-violet-700 shadow-sm hover:bg-violet-700'
+                        : 'bg-violet-50 text-violet-800 border-violet-200 hover:bg-violet-100'
+                    }`}
+                    title="Exibir apenas produtos com Preço Final simulado"
+                  >
+                    <span>Simulados</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                        onlySimulated
+                          ? 'bg-violet-800/70 text-white'
+                          : 'bg-violet-200/80 text-violet-900'
+                      }`}
+                    >
+                      {kpiStats.totalSimulados}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleRestoreAllSimulatedPrices}
+                    className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-700 hover:text-violet-800 hover:border-violet-300 hover:bg-violet-50 transition-colors whitespace-nowrap"
+                    title="Restaurar todos os preços simulados para os valores originais importados"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Restaurar Preços</span>
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1487,6 +1769,18 @@ export default function BatchConference({
                 <strong>{auditedItems.length}</strong> · Margem média:{' '}
                 <strong>{kpiStats.margemMedia.toFixed(1)}%</strong>
               </span>
+
+              {sortConfig.field !== 'none' && isOrderPendingUpdate && (
+                <button
+                  type="button"
+                  onClick={handleReapplySort}
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap"
+                  title="Valores recalculados alterariam a ordenação atual. Clique para reordenar pela coluna ativa."
+                >
+                  <ArrowUpDown className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span>Ordem pendente · Reordenar</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1535,52 +1829,88 @@ export default function BatchConference({
                   <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <th
                       onClick={() => toggleSort('sku')}
-                      className="py-3 pl-4 pr-3 cursor-pointer hover:text-slate-800"
+                      className={`py-3 pl-4 pr-3 cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'sku'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center gap-1">
-                        SKU <ArrowUpDown className="w-3 h-3" />
+                        SKU {renderSortIcon('sku')}
                       </span>
                     </th>
                     <th
                       onClick={() => toggleSort('titulo')}
-                      className="py-3 px-3 cursor-pointer hover:text-slate-800"
+                      className={`py-3 px-3 cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'titulo'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center gap-1">
-                        Produto / Cruzamento <ArrowUpDown className="w-3 h-3" />
+                        Produto / Cruzamento {renderSortIcon('titulo')}
                       </span>
                     </th>
                     <th
                       onClick={() => toggleSort('custo')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-slate-800"
+                      className={`py-3 px-3 text-right cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'custo'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center justify-end gap-1">
-                        Custo Bling <ArrowUpDown className="w-3 h-3" />
+                        Custo Bling {renderSortIcon('custo')}
                       </span>
                     </th>
                     <th
                       onClick={() => toggleSort('preco')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-slate-800"
+                      className={`py-3 px-3 text-right cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'preco'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center justify-end gap-1">
-                        Preço Final <ArrowUpDown className="w-3 h-3" />
+                        Preço Final {renderSortIcon('preco')}
                       </span>
                     </th>
                     <th className="py-3 px-3 text-right">Comissão &amp; Frete/Taxa</th>
                     <th className="py-3 px-3 text-right">Imposto</th>
                     <th
                       onClick={() => toggleSort('lucro')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-slate-800"
+                      className={`py-3 px-3 text-right cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'lucro'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center justify-end gap-1">
-                        Lucro Bruto <ArrowUpDown className="w-3 h-3" />
+                        Lucro Bruto {renderSortIcon('lucro')}
                       </span>
                     </th>
                     <th
                       onClick={() => toggleSort('margem')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-slate-800"
+                      className={`py-3 px-3 text-right cursor-pointer hover:text-slate-800 ${
+                        sortConfig.field === 'margem'
+                          ? isOrderPendingUpdate
+                            ? 'text-amber-700'
+                            : 'text-blue-700'
+                          : ''
+                      }`}
                     >
                       <span className="inline-flex items-center justify-end gap-1">
-                        Margem Real <ArrowUpDown className="w-3 h-3" />
+                        Margem Real {renderSortIcon('margem')}
                       </span>
                     </th>
                     <th className="py-3 px-3 text-right">Preço Sugerido</th>
@@ -1594,12 +1924,16 @@ export default function BatchConference({
                   {paginatedItems.map((item) => {
                     const isExpanded = !!expandedRows[item.id];
                     const missingBling = item.statusCruzamento === 'SEM_CUSTO_BLING';
+                    const isSimulated = !!item.precoSimulado;
+                    const originalPrice = item.precoOriginalImportado ?? item.precoFinalVenda;
 
                     return (
                       <React.Fragment key={item.id}>
                         <tr
                           className={`transition-colors ${
-                            missingBling
+                            isSimulated
+                              ? 'bg-violet-50/40 hover:bg-violet-50/70'
+                              : missingBling
                               ? 'bg-amber-50/60 hover:bg-amber-50'
                               : 'hover:bg-slate-50'
                           }`}
@@ -1609,36 +1943,56 @@ export default function BatchConference({
                             <span className="text-xs font-mono font-bold text-slate-900">
                               {item.sku}
                             </span>
-                            {item.emPromocao && (
+                            {item.emAtacado ? (
+                              <span className="block text-[10px] font-semibold text-indigo-700 mt-0.5">
+                                Atacado (Menor)
+                              </span>
+                            ) : item.emPromocao ? (
                               <span className="block text-[10px] font-semibold text-blue-700 mt-0.5">
                                 Em Promoção
                               </span>
-                            )}
+                            ) : null}
                           </td>
 
                           {/* Título + Metadados Bling */}
-                          <td className="py-3 px-3 align-middle max-w-[270px]">
+                          <td className="py-3 px-3 align-middle max-w-[290px]">
                             <p
                               className="text-xs font-semibold text-slate-900 truncate"
                               title={item.titulo}
                             >
                               {item.titulo}
                             </p>
-                            <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-0.5 tabular-nums">
                               {missingBling ? (
-                                <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
-                                  <PackageX className="w-3 h-3 shrink-0" />
-                                  SEM_CUSTO_BLING
-                                </span>
+                                <>
+                                  <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                                    <PackageX className="w-3 h-3 shrink-0" />
+                                    SEM_CUSTO_BLING
+                                  </span>
+                                  {item.channel === 'mercadolivre' && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>
+                                        Frete: {item.pesoCalculoUsado.toFixed(3)} kg
+                                        {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
+                                          ? ` (Vol: ${item.pesoVolumetricoKg.toFixed(3)} kg)`
+                                          : ''}
+                                      </span>
+                                    </>
+                                  )}
+                                </>
                               ) : (
                                 <>
                                   <span>Estoque: {item.estoqueFisico}</span>
                                   <span aria-hidden="true">·</span>
                                   <span>
-                                    Peso:{' '}
-                                    {item.pesoBruto >= 0.001
-                                      ? `${item.pesoBruto.toFixed(3)} kg`
-                                      : `padrão (${item.pesoCalculoUsado} kg)`}
+                                    {item.channel === 'mercadolivre' ? 'Frete:' : 'Peso:'}{' '}
+                                    {item.semPesoBling
+                                      ? `padrão (${item.pesoCalculoUsado} kg)`
+                                      : `${item.pesoCalculoUsado.toFixed(3)} kg`}
+                                    {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
+                                      ? ` (Vol: ${item.pesoVolumetricoKg.toFixed(3)} kg)`
+                                      : ''}
                                   </span>
                                 </>
                               )}
@@ -1665,16 +2019,87 @@ export default function BatchConference({
                             </div>
                           </td>
 
-                          {/* Preço Final Venda (Promo vs Comum) */}
+                          {/* Preço Final Venda (Simulação inline com Enter / onBlur + Restauração) */}
                           <td className="py-3 px-3 text-right align-middle whitespace-nowrap tabular-nums">
-                            <div className="text-sm font-bold text-blue-600">
-                              {formatCurrency(item.precoFinalVenda)}
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <span
+                                className={`text-[10px] ${
+                                  isSimulated ? 'font-bold text-violet-600' : 'text-slate-400'
+                                }`}
+                              >
+                                R$
+                              </span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={getPriceInputValue(item)}
+                                onChange={(e) => handlePriceInputChange(item, e.target.value)}
+                                onBlur={(e) => {
+                                  if (skipBlurCommitRef.current[item.id]) {
+                                    delete skipBlurCommitRef.current[item.id];
+                                    return;
+                                  }
+                                  commitSimulatedPrice(item, e.target.value);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    skipBlurCommitRef.current[item.id] = true;
+                                    commitSimulatedPrice(item, e.currentTarget.value);
+                                    e.currentTarget.blur();
+                                  } else if (e.key === 'Escape') {
+                                    skipBlurCommitRef.current[item.id] = true;
+                                    clearPriceBuffer(item.id);
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                placeholder="0,00"
+                                aria-label={`Simular preço final do SKU ${item.sku}`}
+                                title={
+                                  isSimulated
+                                    ? `Preço original importado: ${formatCurrency(originalPrice)} (pressione Enter ou saia do campo para simular)`
+                                    : 'Digite um novo preço e pressione Enter ou saia do campo para simular'
+                                }
+                                className={`w-20 h-7 px-2 text-right text-xs font-bold rounded border focus:bg-white focus:outline-none ${
+                                  isSimulated
+                                    ? 'bg-violet-50 border-violet-400 text-violet-900 ring-1 ring-violet-200 focus:ring-2 focus:ring-violet-500'
+                                    : 'bg-slate-50 border-slate-200 text-blue-700 hover:border-slate-300 focus:ring-1 focus:ring-blue-500'
+                                }`}
+                              />
+                              {isSimulated && (
+                                <button
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => handleRestoreSimulatedPrice(item)}
+                                  title={`Restaurar preço original (${formatCurrency(originalPrice)})`}
+                                  aria-label={`Restaurar preço original do SKU ${item.sku}`}
+                                  className="w-6 h-7 inline-flex items-center justify-center rounded border border-violet-200 bg-white text-violet-700 hover:bg-violet-100 hover:text-violet-900 transition-colors shrink-0"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
-                            {item.emPromocao && item.precoComum > 0 && (
-                              <div className="text-[11px] text-slate-400 line-through">
+
+                            {isSimulated ? (
+                              <div
+                                className="mt-1 flex items-center justify-end gap-1.5"
+                                title={`Preço original importado: ${formatCurrency(originalPrice)}`}
+                              >
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-violet-100 text-violet-800 border border-violet-200">
+                                  Simulado
+                                </span>
+                                <span className="text-[11px] text-slate-400 line-through">
+                                  {formatCurrency(originalPrice)}
+                                </span>
+                              </div>
+                            ) : item.emAtacado && item.precoComum > item.precoFinalVenda ? (
+                              <div className="text-[11px] text-slate-400 line-through mt-0.5">
                                 Comum: {formatCurrency(item.precoComum)}
                               </div>
-                            )}
+                            ) : item.emPromocao && item.precoComum > 0 ? (
+                              <div className="text-[11px] text-slate-400 line-through mt-0.5">
+                                Comum: {formatCurrency(item.precoComum)}
+                              </div>
+                            ) : null}
                           </td>
 
                           {/* Comissão & Frete/Taxa */}
@@ -1830,6 +2255,54 @@ export default function BatchConference({
                                       </span>
                                     </div>
                                   </>
+                                ) : item.channel === 'mercadolivre' ? (
+                                  <>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Preços (Normal / Promo / Atacado)
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {formatCurrency(item.precoComum)} /{' '}
+                                        {item.precoPromocao > 0
+                                          ? formatCurrency(item.precoPromocao)
+                                          : 'Sem promo'}{' '}
+                                        /{' '}
+                                        {item.precoAtacadoMinimo && item.precoAtacadoMinimo > 0
+                                          ? formatCurrency(item.precoAtacadoMinimo)
+                                          : 'Sem atacado'}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Peso Físico vs Volumétrico (÷6000)
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        Físico:{' '}
+                                        {item.pesoBruto > 0
+                                          ? `${item.pesoBruto.toFixed(3)} kg`
+                                          : '0,000 kg'}{' '}
+                                        · Vol.:{' '}
+                                        {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
+                                          ? `${item.pesoVolumetricoKg.toFixed(3)} kg`
+                                          : '---'}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span className="block text-[11px] text-slate-500">
+                                        Peso Frete · Origem Tarifa
+                                      </span>
+                                      <span className="font-semibold text-slate-900 mt-0.5 block">
+                                        {item.pesoCalculoUsado.toFixed(3)} kg ·{' '}
+                                        {item.tarifaPlanilhaPercent && item.tarifaPlanilhaPercent > 0
+                                          ? `Planilha (${item.tarifaPlanilhaPercent}%)`
+                                          : `Fallback ${
+                                              item.tipoAnuncioAplicado === 'premium'
+                                                ? 'Premium'
+                                                : 'Clássico'
+                                            } (${item.comissaoPercent}%)`}
+                                      </span>
+                                    </div>
+                                  </>
                                 ) : (
                                   <>
                                     <div>
@@ -1871,6 +2344,26 @@ export default function BatchConference({
                                       : '---'}
                                   </span>
                                 </div>
+                                {isSimulated && (
+                                  <div>
+                                    <span className="block text-[11px] text-violet-700">
+                                      Simulação de Preço Ativa
+                                    </span>
+                                    <div className="mt-0.5 flex items-center gap-2">
+                                      <span className="font-semibold text-slate-900">
+                                        Original: {formatCurrency(originalPrice)}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRestoreSimulatedPrice(item)}
+                                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-violet-700 hover:text-violet-900 underline"
+                                      >
+                                        <RotateCcw className="w-3 h-3" />
+                                        Restaurar
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1931,43 +2424,6 @@ export default function BatchConference({
                 </div>
               </div>
             )}
-          </div>
-        </div>
-      ) : (
-        /* Empty State */
-        <div className="p-10 text-center space-y-4">
-          <div className="mx-auto w-12 h-12 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center">
-            <Layers className="w-6 h-6" />
-          </div>
-          <div className="max-w-lg mx-auto space-y-1.5">
-            <h3 className="text-base font-bold text-slate-900">
-              Envie suas planilhas para cruzar e auditar automaticamente
-            </h3>
-            <p className="text-xs text-slate-500">
-              {isShopee
-                ? 'Carregue a Base do Bling, o arquivo de Preço Comum da Shopee e opcionalmente a planilha de Promoção Shopee. O sistema faz o cruzamento por SKU automaticamente.'
-                : isTikTok
-                ? 'Carregue a Base do Bling e a planilha bruta exportada do TikTok Shop. O sistema lê automaticamente o cabeçalho na linha 3, ignora linhas de instrução e cruza o SKU do vendedor com o Bling.'
-                : 'Carregue a Base do Bling e a planilha do Mercado Livre. O sistema cruza o SKU, resolve preços promocionais e aplica o Peso bruto do Bling na tabela de frete do ML.'}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={handleLoadSample}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              Carregar Exemplo ({getChannelDisplayLabel(selectedChannel)} + Bling)
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadTemplates}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
-            >
-              <Download className="w-4 h-4" />
-              Baixar Planilhas Modelo (.xlsx)
-            </button>
           </div>
         </div>
       )}
