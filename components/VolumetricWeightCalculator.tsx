@@ -22,10 +22,11 @@ export default function VolumetricWeightCalculator({
 
   const volumetricWeight = l > 0 && w > 0 && h > 0 ? (l * w * h) / 6000 : 0;
 
-  // Regra Mercado Livre: se o peso volumétrico for <= 2 kg, usa o peso físico.
-  // Se for > 2 kg, usa o maior valor entre o físico e o volumétrico.
-  const finalWeight = volumetricWeight <= 2 ? pw : Math.max(pw, volumetricWeight);
+  // Peso considerado no frete do Mercado Livre: maior valor entre o peso físico e o peso volumétrico.
+  const finalWeight = Math.max(pw, volumetricWeight);
   const hasResult = finalWeight >= 0.001;
+  const activeWeightSource =
+    !hasResult ? null : volumetricWeight > pw ? 'Volumétrico' : 'Físico';
 
   return (
     <section
@@ -46,7 +47,7 @@ export default function VolumetricWeightCalculator({
           </span>
           {hasResult && (
             <span className="text-[11px] font-bold text-blue-600 bg-blue-50 border border-blue-100 px-1.5 py-0.5 rounded tabular-nums">
-              {finalWeight.toFixed(3).replace('.', ',')} kg
+              {finalWeight.toFixed(3).replace('.', ',')} kg ({activeWeightSource})
             </span>
           )}
         </button>
@@ -153,6 +154,11 @@ export default function VolumetricWeightCalculator({
               <strong className="text-emerald-700">
                 {finalWeight.toFixed(3).replace('.', ',')} kg
               </strong>
+              {activeWeightSource ? (
+                <span className="ml-1 text-[11px] font-semibold text-slate-500">
+                  ({activeWeightSource})
+                </span>
+              ) : null}
             </span>
           </div>
 

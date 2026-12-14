@@ -753,11 +753,27 @@ export default function BatchConference({
       'Custo Bling (R$)': it.precoCusto,
       'Estoque Físico': it.estoqueFisico,
       'Peso Bruto (kg)': it.pesoBruto,
+      'Origem Peso Físico':
+        it.pesoFisicoOrigem === 'planilha'
+          ? 'Planilha ML'
+          : it.pesoFisicoOrigem === 'bling'
+          ? 'Bling'
+          : '-',
+      'Dimensões ML (A×L×P cm)':
+        it.alturaCm && it.larguraCm && it.profundidadeCm
+          ? `${it.alturaCm}×${it.larguraCm}×${it.profundidadeCm}`
+          : '',
       'Peso Volumétrico (kg)':
         it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
           ? Number(it.pesoVolumetricoKg.toFixed(3))
           : '',
       'Peso Considerado Frete (kg)': Number(it.pesoCalculoUsado.toFixed(3)),
+      'Critério Peso Frete':
+        it.criterioPesoFrete === 'volumetrico'
+          ? 'Volumétrico'
+          : it.criterioPesoFrete === 'padrao'
+          ? 'Padrão'
+          : 'Físico',
       'Comissão (%)': it.comissaoPercent,
       'Comissão Base (%)': it.comissaoBasePercent ?? it.comissaoPercent,
       'Comissão Afiliado (%)': it.comissaoAfiliadoPercent ?? 0,
@@ -816,11 +832,27 @@ export default function BatchConference({
       Custo_Bling: it.precoCusto,
       Estoque_Fisico: it.estoqueFisico,
       Peso_Bruto_kg: it.pesoBruto,
+      Origem_Peso_Fisico:
+        it.pesoFisicoOrigem === 'planilha'
+          ? 'Planilha_ML'
+          : it.pesoFisicoOrigem === 'bling'
+          ? 'Bling'
+          : '-',
+      Dimensoes_ML_cm:
+        it.alturaCm && it.larguraCm && it.profundidadeCm
+          ? `${it.alturaCm}x${it.larguraCm}x${it.profundidadeCm}`
+          : '',
       Peso_Volumetrico_kg:
         it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
           ? Number(it.pesoVolumetricoKg.toFixed(3))
           : '',
       Peso_Considerado_Frete_kg: Number(it.pesoCalculoUsado.toFixed(3)),
+      Criterio_Peso_Frete:
+        it.criterioPesoFrete === 'volumetrico'
+          ? 'Volumetrico'
+          : it.criterioPesoFrete === 'padrao'
+          ? 'Padrao'
+          : 'Fisico',
       Comissao_Total_Pct: it.comissaoPercent,
       Comissao_Base_Pct: it.comissaoBasePercent ?? it.comissaoPercent,
       Comissao_Afiliado_Pct: it.comissaoAfiliadoPercent ?? 0,
@@ -909,8 +941,18 @@ export default function BatchConference({
         ? 'Promo'
         : 'Normal',
       formatCurrency(it.precoCusto),
-      it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
-        ? `${it.pesoCalculoUsado.toFixed(3)} (V:${it.pesoVolumetricoKg.toFixed(2)})`
+      it.channel === 'mercadolivre'
+        ? `${it.pesoCalculoUsado.toFixed(3)} (${
+            it.criterioPesoFrete === 'volumetrico'
+              ? 'Vol.'
+              : it.criterioPesoFrete === 'padrao'
+              ? 'Pad.'
+              : 'Fís.'
+          }${
+            it.pesoVolumetricoKg && it.pesoVolumetricoKg > 0
+              ? ` | V:${it.pesoVolumetricoKg.toFixed(3)}`
+              : ''
+          })`
         : `${it.pesoCalculoUsado.toFixed(3)}`,
       formatCurrency(it.comissaoValor),
       formatCurrency(it.freteTaxaValor),
@@ -1344,7 +1386,8 @@ export default function BatchConference({
                   Lê a aba <strong>Anúncios</strong> (linha 7+): menor preço entre{' '}
                   <strong>Normal</strong>, <strong>Promoção</strong> e <strong>Atacado</strong>,{' '}
                   <strong>Tarifa de venda</strong> (fallback Clássico/Premium) e{' '}
-                  <strong>Peso volumétrico</strong> ((A×L×P)÷6000).
+                  <strong>Dimensões/Peso do pacote</strong> para o cálculo do{' '}
+                  <strong>peso volumétrico</strong> ((A×L×P)÷6000).
                 </p>
               </div>
 
@@ -1504,7 +1547,7 @@ export default function BatchConference({
                 </span>
               ) : (
                 <span>
-                  Tabela oficial ML 2026 (maior peso entre físico Bling/planilha e volumétrico quando &gt; 2 kg)
+                  Tabela oficial ML 2026 (maior peso entre físico da planilha ML / fallback Bling e volumétrico (A×L×P)÷6000)
                 </span>
               )}
             </div>
@@ -1964,38 +2007,67 @@ export default function BatchConference({
                             </p>
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-0.5 tabular-nums">
                               {missingBling ? (
+                                <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                                  <PackageX className="w-3 h-3 shrink-0" />
+                                  SEM_CUSTO_BLING
+                                </span>
+                              ) : (
+                                <span>Estoque: {item.estoqueFisico}</span>
+                              )}
+
+                              {item.channel === 'mercadolivre' ? (
                                 <>
-                                  <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
-                                    <PackageX className="w-3 h-3 shrink-0" />
-                                    SEM_CUSTO_BLING
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex flex-wrap items-center gap-1">
+                                    <span>
+                                      Frete:{' '}
+                                      {item.semPesoBling
+                                        ? `padrão (${item.pesoCalculoUsado} kg)`
+                                        : `${item.pesoCalculoUsado.toFixed(3)} kg`}
+                                    </span>
+                                    {!item.semPesoBling && (
+                                      <span
+                                        className={`inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold border ${
+                                          item.criterioPesoFrete === 'volumetrico'
+                                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                            : 'bg-slate-100 text-slate-700 border-slate-200'
+                                        }`}
+                                        title={
+                                          item.criterioPesoFrete === 'volumetrico'
+                                            ? 'Faixa de frete definida pelo peso volumétrico (maior que o físico)'
+                                            : 'Faixa de frete definida pelo peso físico'
+                                        }
+                                      >
+                                        {item.criterioPesoFrete === 'volumetrico'
+                                          ? 'Volumétrico'
+                                          : 'Físico'}
+                                      </span>
+                                    )}
                                   </span>
-                                  {item.channel === 'mercadolivre' && (
+                                  {(item.pesoVolumetricoKg ?? 0) > 0 && (
                                     <>
                                       <span aria-hidden="true">·</span>
-                                      <span>
-                                        Frete: {item.pesoCalculoUsado.toFixed(3)} kg
-                                        {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
-                                          ? ` (Vol: ${item.pesoVolumetricoKg.toFixed(3)} kg)`
-                                          : ''}
-                                      </span>
+                                      <span>Vol.: {item.pesoVolumetricoKg!.toFixed(3)} kg</span>
+                                    </>
+                                  )}
+                                  {item.criterioPesoFrete === 'volumetrico' && item.pesoBruto > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>Fís.: {item.pesoBruto.toFixed(3)} kg</span>
                                     </>
                                   )}
                                 </>
-                              ) : (
+                              ) : !missingBling ? (
                                 <>
-                                  <span>Estoque: {item.estoqueFisico}</span>
                                   <span aria-hidden="true">·</span>
                                   <span>
-                                    {item.channel === 'mercadolivre' ? 'Frete:' : 'Peso:'}{' '}
+                                    Peso:{' '}
                                     {item.semPesoBling
                                       ? `padrão (${item.pesoCalculoUsado} kg)`
                                       : `${item.pesoCalculoUsado.toFixed(3)} kg`}
-                                    {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
-                                      ? ` (Vol: ${item.pesoVolumetricoKg.toFixed(3)} kg)`
-                                      : ''}
                                   </span>
                                 </>
-                              )}
+                              ) : null}
                             </div>
                           </td>
 
@@ -2279,17 +2351,27 @@ export default function BatchConference({
                                       <span className="font-semibold text-slate-900 mt-0.5 block">
                                         Físico:{' '}
                                         {item.pesoBruto > 0
-                                          ? `${item.pesoBruto.toFixed(3)} kg`
+                                          ? `${item.pesoBruto.toFixed(3)} kg (${
+                                              item.pesoFisicoOrigem === 'planilha' ? 'ML' : 'Bling'
+                                            })`
                                           : '0,000 kg'}{' '}
                                         · Vol.:{' '}
                                         {item.pesoVolumetricoKg && item.pesoVolumetricoKg > 0
                                           ? `${item.pesoVolumetricoKg.toFixed(3)} kg`
-                                          : '---'}
+                                          : '0,000 kg'}
                                       </span>
+                                      {(item.alturaCm ?? 0) > 0 &&
+                                        (item.larguraCm ?? 0) > 0 &&
+                                        (item.profundidadeCm ?? 0) > 0 && (
+                                          <span className="block text-[10px] text-slate-500 mt-0.5">
+                                            Medidas: {item.alturaCm} × {item.larguraCm} ×{' '}
+                                            {item.profundidadeCm} cm
+                                          </span>
+                                        )}
                                     </div>
                                     <div>
                                       <span className="block text-[11px] text-slate-500">
-                                        Peso Frete · Origem Tarifa
+                                        Peso Frete ({item.criterioPesoFrete === 'volumetrico' ? 'Volumétrico' : item.criterioPesoFrete === 'padrao' ? 'Padrão' : 'Físico'}) · Tarifa
                                       </span>
                                       <span className="font-semibold text-slate-900 mt-0.5 block">
                                         {item.pesoCalculoUsado.toFixed(3)} kg ·{' '}

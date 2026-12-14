@@ -35,6 +35,7 @@ export interface ShopeePromoParseResult {
 }
 
 export type PriceSourceType = 'normal' | 'promocao' | 'atacado';
+export type WeightSourceType = 'fisico' | 'volumetrico' | 'padrao';
 
 export interface MercadoLivreSheetRow {
   skuNormalizado: string;
@@ -81,11 +82,13 @@ export interface MergedMarketplaceItem {
   estoqueFisico: number;
   pesoBruto: number;
   pesoFisicoPlanilha?: number;
+  pesoFisicoOrigem?: 'bling' | 'planilha' | 'nenhum';
   alturaCm?: number;
   larguraCm?: number;
   profundidadeCm?: number;
   pesoVolumetricoKg?: number;
   pesoCalculoUsado: number;
+  criterioPesoFrete?: WeightSourceType;
   semPesoBling: boolean;
   statusCruzamento: CruzamentoStatus;
   tarifaPlanilhaPercent?: number;
@@ -323,23 +326,52 @@ function parsePositiveMetric(value: unknown): number {
   }
   const rawStr = String(value).trim();
   if (!rawStr || rawStr === '-') return 0;
-  const cleaned = rawStr.replace(/\s*(cm|kg)$/i, '').trim();
+  const isMm = /\d\s*mm\b/i.test(rawStr) && !/\bcm\b/i.test(rawStr);
+  const cleaned = rawStr.replace(/\s*(cm|mm|kg)$/i, '').trim();
   const parsed = parseStrictPriceValue(cleaned);
-  return parsed !== null && parsed > 0 ? parsed : 0;
+  if (parsed === null || parsed <= 0) return 0;
+  return isMm ? parsed / 10 : parsed;
 }
 
-function parsePositiveWeightKg(value: unknown): number {
+function parseCombinedDimensionsCm(
+  value: unknown
+): { alturaCm: number; larguraCm: number; profundidadeCm: number } | null {
+  if (value === null || value === undefined) return null;
+  const rawStr = String(value).trim();
+  if (!rawStr || rawStr === '-') return null;
+  const isMm = /\bmm\b/i.test(rawStr) && !/\bcm\b/i.test(rawStr);
+  const matches = rawStr.match(/\d+(?:[.,]\d+)?/g);
+  if (!matches || matches.length < 3) return null;
+  const dims = matches
+    .slice(0, 3)
+    .map((m) => parseStrictPriceValue(m))
+    .filter((v): v is number => v !== null && v > 0);
+  if (dims.length < 3) return null;
+  const factor = isMm ? 0.1 : 1;
+  return {
+    alturaCm: dims[0] * factor,
+    larguraCm: dims[1] * factor,
+    profundidadeCm: dims[2] * factor,
+  };
+}
+
+function parsePositiveWeightKg(value: unknown, defaultGrams: boolean = false): number {
   if (value === null || value === undefined || value === '') return 0;
   if (typeof value === 'number') {
-    return Number.isFinite(value) && value > 0 ? value : 0;
+    if (!Number.isFinite(value) || value <= 0) return 0;
+    return defaultGrams ? value / 1000 : value;
   }
   const rawStr = String(value).trim();
   if (!rawStr || rawStr === '-') return 0;
-  const hasExplicitGrams = /\d\s*g\b/i.test(rawStr) && !/kg/i.test(rawStr);
+  const hasExplicitKg = /\bkg\b/i.test(rawStr);
+  const hasExplicitGrams = /\d\s*g\b/i.test(rawStr) && !hasExplicitKg;
   const cleaned = rawStr.replace(/\s*(kg|g)$/i, '').trim();
   const parsed = parseStrictPriceValue(cleaned);
   if (parsed === null || parsed <= 0) return 0;
-  return hasExplicitGrams ? parsed / 1000 : parsed;
+  if (hasExplicitGrams || (!hasExplicitKg && defaultGrams)) {
+    return parsed / 1000;
+  }
+  return parsed;
 }
 
 function extractFullSheetRows(ws: XLSX.WorkSheet | undefined): any[][] {
@@ -878,7 +910,9 @@ interface MLColumnMap {
   altura: number;
   largura: number;
   profundidade: number;
+  dimensoes: number;
   pesoFisico: number;
+  pesoIsGrams: boolean;
 }
 
 interface MLHeaderCandidate {
@@ -890,6 +924,10 @@ interface MLHeaderCandidate {
   normalizedHeaders: string[];
   score: number;
   requiredCount: number;
+}
+
+function isGramsWeightHeader(cell: string): boolean {
+  return (/\(g\)/.test(cell) || /\bgramas?\b/.test(cell)) && !/kg|quilo/.test(cell);
 }
 
 function matchMLHeaderRow(
@@ -908,7 +946,9 @@ function matchMLHeaderRow(
   let alturaIdx = -1;
   let larguraIdx = -1;
   let profundidadeIdx = -1;
+  let dimensoesIdx = -1;
   let pesoFisicoIdx = -1;
+  let pesoIsGrams = false;
 
   // Passo 1: correspondências exatas (identificadores internos da linha 1 e nomes PT da linha 4)
   for (let c = 0; c < normalizedCells.length; c++) {
@@ -977,37 +1017,81 @@ function matchMLHeaderRow(
     ) {
       tarifaIdx = c;
     } else if (
+      dimensoesIdx === -1 &&
+      (cell === 'package_dimensions' ||
+        cell === 'shipping_dimensions' ||
+        cell === 'dimensions' ||
+        cell === 'dimensoes do pacote' ||
+        cell === 'dimensoes do pacote (cm)' ||
+        cell === 'dimensoes da embalagem' ||
+        cell === 'dimensoes (cm)' ||
+        cell === 'dimensoes' ||
+        cell === 'medidas do pacote' ||
+        cell === 'medidas (cm)')
+    ) {
+      dimensoesIdx = c;
+    } else if (
       alturaIdx === -1 &&
-      (cell === 'shipping_height' || cell === 'height' || cell === 'altura (cm)' || cell === 'altura')
+      (cell === 'shipping_height' ||
+        cell === 'package_height' ||
+        cell === 'height' ||
+        cell === 'altura (cm)' ||
+        cell === 'altura do pacote (cm)' ||
+        cell === 'altura do pacote' ||
+        cell === 'altura da embalagem (cm)' ||
+        cell === 'altura')
     ) {
       alturaIdx = c;
     } else if (
       larguraIdx === -1 &&
-      (cell === 'shipping_width' || cell === 'width' || cell === 'largura (cm)' || cell === 'largura')
+      (cell === 'shipping_width' ||
+        cell === 'package_width' ||
+        cell === 'width' ||
+        cell === 'largura (cm)' ||
+        cell === 'largura do pacote (cm)' ||
+        cell === 'largura do pacote' ||
+        cell === 'largura da embalagem (cm)' ||
+        cell === 'largura')
     ) {
       larguraIdx = c;
     } else if (
       profundidadeIdx === -1 &&
       (cell === 'shipping_depth' ||
+        cell === 'package_depth' ||
         cell === 'depth' ||
         cell === 'shipping_length' ||
+        cell === 'package_length' ||
         cell === 'length' ||
         cell === 'profundidade (cm)' ||
+        cell === 'profundidade do pacote (cm)' ||
+        cell === 'profundidade do pacote' ||
+        cell === 'profundidade da embalagem (cm)' ||
         cell === 'profundidade' ||
         cell === 'comprimento (cm)' ||
+        cell === 'comprimento do pacote (cm)' ||
+        cell === 'comprimento do pacote' ||
         cell === 'comprimento')
     ) {
       profundidadeIdx = c;
     } else if (
       pesoFisicoIdx === -1 &&
       (cell === 'shipping_weight' ||
-        cell === 'weight' ||
         cell === 'package_weight' ||
+        cell === 'weight' ||
         cell === 'peso fisico (kg)' ||
+        cell === 'peso fisico (g)' ||
         cell === 'peso fisico' ||
-        cell === 'peso (kg)')
+        cell === 'peso do pacote (kg)' ||
+        cell === 'peso do pacote (g)' ||
+        cell === 'peso do pacote' ||
+        cell === 'peso da embalagem (kg)' ||
+        cell === 'peso da embalagem' ||
+        cell === 'peso (kg)' ||
+        cell === 'peso (g)' ||
+        cell === 'peso')
     ) {
       pesoFisicoIdx = c;
+      pesoIsGrams = isGramsWeightHeader(cell);
     }
   }
 
@@ -1090,22 +1174,37 @@ function matchMLHeaderRow(
       (cell.includes('tarifa') || cell.includes('comissao'))
     ) {
       tarifaIdx = c;
-    } else if (alturaIdx === -1 && cell.includes('altura')) {
+    } else if (
+      dimensoesIdx === -1 &&
+      c !== alturaIdx &&
+      c !== larguraIdx &&
+      c !== profundidadeIdx &&
+      (cell.includes('dimensoes') || cell.includes('medidas do pacote')) &&
+      !cell.includes('peso')
+    ) {
+      dimensoesIdx = c;
+    } else if (alturaIdx === -1 && c !== dimensoesIdx && cell.includes('altura')) {
       alturaIdx = c;
-    } else if (larguraIdx === -1 && cell.includes('largura')) {
+    } else if (larguraIdx === -1 && c !== dimensoesIdx && cell.includes('largura')) {
       larguraIdx = c;
     } else if (
       profundidadeIdx === -1 &&
+      c !== dimensoesIdx &&
       (cell.includes('profundidade') || cell.includes('comprimento'))
     ) {
       profundidadeIdx = c;
     } else if (
       pesoFisicoIdx === -1 &&
+      c !== dimensoesIdx &&
       cell.includes('peso') &&
       !cell.includes('volum') &&
-      !cell.includes('cubad')
+      !cell.includes('cubad') &&
+      !cell.includes('unidade') &&
+      !cell.includes('faixa') &&
+      !cell.includes('tipo')
     ) {
       pesoFisicoIdx = c;
+      pesoIsGrams = isGramsWeightHeader(cell);
     }
   }
 
@@ -1122,6 +1221,7 @@ function matchMLHeaderRow(
   if (alturaIdx !== -1) score += 1;
   if (larguraIdx !== -1) score += 1;
   if (profundidadeIdx !== -1) score += 1;
+  if (dimensoesIdx !== -1) score += 1;
   if (pesoFisicoIdx !== -1) score += 1;
 
   const requiredCount =
@@ -1140,7 +1240,9 @@ function matchMLHeaderRow(
       altura: alturaIdx,
       largura: larguraIdx,
       profundidade: profundidadeIdx,
+      dimensoes: dimensoesIdx,
       pesoFisico: pesoFisicoIdx,
+      pesoIsGrams,
     },
     normalizedHeaders,
     score,
@@ -1151,6 +1253,7 @@ function matchMLHeaderRow(
 function mergeMLColumnMaps(primary: MLColumnMap, secondary: MLColumnMap): MLColumnMap {
   const pick = (a: number, b: number) => (a !== -1 ? a : b);
   const tieredSet = new Set<number>([...primary.tieredPrices, ...secondary.tieredPrices]);
+  const primaryHasWeight = primary.pesoFisico !== -1;
   return {
     sku: pick(primary.sku, secondary.sku),
     titulo: pick(primary.titulo, secondary.titulo),
@@ -1162,7 +1265,9 @@ function mergeMLColumnMaps(primary: MLColumnMap, secondary: MLColumnMap): MLColu
     altura: pick(primary.altura, secondary.altura),
     largura: pick(primary.largura, secondary.largura),
     profundidade: pick(primary.profundidade, secondary.profundidade),
+    dimensoes: pick(primary.dimensoes, secondary.dimensoes),
     pesoFisico: pick(primary.pesoFisico, secondary.pesoFisico),
+    pesoIsGrams: primaryHasWeight ? primary.pesoIsGrams : secondary.pesoIsGrams,
   };
 }
 
@@ -1192,7 +1297,15 @@ function isMLInternalIdentifierRow(row: any[]): boolean {
       c === 'shipping_height' ||
       c === 'shipping_width' ||
       c === 'shipping_depth' ||
+      c === 'shipping_length' ||
       c === 'shipping_weight' ||
+      c === 'shipping_dimensions' ||
+      c === 'package_height' ||
+      c === 'package_width' ||
+      c === 'package_depth' ||
+      c === 'package_length' ||
+      c === 'package_weight' ||
+      c === 'package_dimensions' ||
       /^tiered_pricing_price_\d+$/.test(c)
   );
   return internalMatches.length >= 2;
@@ -1246,6 +1359,10 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
 
     const row1Match = rawRows[0] ? matchMLHeaderRow(rawRows[0]) : null;
     const hasRow1InternalIds = rawRows[0] ? isMLInternalIdentifierRow(rawRows[0]) : false;
+    const row4Match =
+      hasRow1InternalIds && rawRows[3] && Array.isArray(rawRows[3])
+        ? matchMLHeaderRow(rawRows[3])
+        : null;
 
     let nonEmptyRowsScanned = 0;
     for (let r = 0; r < rawRows.length && nonEmptyRowsScanned < 40; r++) {
@@ -1267,9 +1384,13 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
       // e Linha 4 tem os nomes em português; os dados reais começam na Linha 7 (índice 6).
       const isOfficialTemplatePtRow =
         hasRow1InternalIds && r >= 1 && r <= 5 && match.requiredCount >= 2;
+      const isOfficialTemplateRow1 =
+        hasRow1InternalIds && r === 0 && !!row4Match && row4Match.score >= 5;
       const effectiveCols =
         isOfficialTemplatePtRow && row1Match
           ? mergeMLColumnMaps(match.cols, row1Match.cols)
+          : isOfficialTemplateRow1 && row4Match
+          ? mergeMLColumnMaps(match.cols, row4Match.cols)
           : match.cols;
       const effectiveRequired =
         (effectiveCols.sku !== -1 ? 1 : 0) +
@@ -1285,6 +1406,7 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
 
       const dataStartRowIndex =
         isOfficialTemplatePtRow ||
+        isOfficialTemplateRow1 ||
         (normalizeHeaderText(sheetName) === 'anuncios' && r === 3 && rawRows.length > 6)
           ? Math.max(r + 1, 6)
           : r + 1;
@@ -1398,12 +1520,22 @@ export function parseMercadoLivreSheetWorkbook(workbook: XLSX.WorkBook): {
     const tipoAnuncio =
       cols.tipo !== -1 ? normalizeMLListingType(row[cols.tipo]) : undefined;
 
-    const alturaCm = cols.altura !== -1 ? parsePositiveMetric(row[cols.altura]) : 0;
-    const larguraCm = cols.largura !== -1 ? parsePositiveMetric(row[cols.largura]) : 0;
-    const profundidadeCm =
+    let alturaCm = cols.altura !== -1 ? parsePositiveMetric(row[cols.altura]) : 0;
+    let larguraCm = cols.largura !== -1 ? parsePositiveMetric(row[cols.largura]) : 0;
+    let profundidadeCm =
       cols.profundidade !== -1 ? parsePositiveMetric(row[cols.profundidade]) : 0;
+
+    if ((alturaCm <= 0 || larguraCm <= 0 || profundidadeCm <= 0) && cols.dimensoes !== -1) {
+      const combined = parseCombinedDimensionsCm(row[cols.dimensoes]);
+      if (combined) {
+        if (alturaCm <= 0) alturaCm = combined.alturaCm;
+        if (larguraCm <= 0) larguraCm = combined.larguraCm;
+        if (profundidadeCm <= 0) profundidadeCm = combined.profundidadeCm;
+      }
+    }
+
     const pesoFisicoPlanilhaKg =
-      cols.pesoFisico !== -1 ? parsePositiveWeightKg(row[cols.pesoFisico]) : 0;
+      cols.pesoFisico !== -1 ? parsePositiveWeightKg(row[cols.pesoFisico], cols.pesoIsGrams) : 0;
 
     const pesoVolumetricoKg =
       alturaCm > 0 && larguraCm > 0 && profundidadeCm > 0
@@ -1748,7 +1880,9 @@ export function mergeMarketplaceWithBling(params: {
         precoCusto: bling ? bling.precoCusto : 0,
         estoqueFisico: bling ? bling.estoqueFisico : 0,
         pesoBruto,
+        pesoFisicoOrigem: semPesoBling ? 'nenhum' : 'bling',
         pesoCalculoUsado,
+        criterioPesoFrete: semPesoBling ? 'padrao' : 'fisico',
         semPesoBling,
         statusCruzamento,
       });
@@ -1777,7 +1911,9 @@ export function mergeMarketplaceWithBling(params: {
         precoCusto: bling ? bling.precoCusto : 0,
         estoqueFisico: bling ? bling.estoqueFisico : 0,
         pesoBruto,
+        pesoFisicoOrigem: semPesoBling ? 'nenhum' : 'bling',
         pesoCalculoUsado,
+        criterioPesoFrete: semPesoBling ? 'padrao' : 'fisico',
         semPesoBling,
         statusCruzamento,
       });
@@ -1793,20 +1929,22 @@ export function mergeMarketplaceWithBling(params: {
 
       const pesoBrutoBling = bling ? bling.pesoBruto : 0;
       const pesoFisicoPlanilha = row.pesoFisicoPlanilhaKg ?? 0;
-      const pesoFisicoBase = pesoBrutoBling >= 0.001 ? pesoBrutoBling : pesoFisicoPlanilha;
+      const pesoFisicoOrigem: 'bling' | 'planilha' | 'nenhum' =
+        pesoFisicoPlanilha >= 0.001 ? 'planilha' : pesoBrutoBling >= 0.001 ? 'bling' : 'nenhum';
+      const pesoFisicoBase =
+        pesoFisicoPlanilha >= 0.001 ? pesoFisicoPlanilha : pesoBrutoBling >= 0.001 ? pesoBrutoBling : 0;
       const pesoVolumetricoKg = row.pesoVolumetricoKg ?? 0;
 
-      // Regra Mercado Livre: quando peso volumétrico > 2 kg, aplica o maior entre físico e volumétrico;
-      // caso contrário (<= 2 kg), aplica o peso físico (com fallback para volumétrico apenas se físico estiver ausente).
-      const pesoConsiderado =
-        pesoVolumetricoKg > 2
-          ? Math.max(pesoFisicoBase, pesoVolumetricoKg)
-          : pesoFisicoBase >= 0.001
-          ? pesoFisicoBase
-          : pesoVolumetricoKg;
-
+      // Peso considerado para frete do Mercado Livre: maior valor entre o peso físico (planilha ML -> fallback Bling)
+      // e o peso volumétrico ((A × L × P) / 6000).
+      const pesoConsiderado = Math.max(pesoFisicoBase, pesoVolumetricoKg);
       const semPesoBling = pesoConsiderado < 0.001;
       const pesoCalculoUsado = semPesoBling ? fallbackWeightKg : pesoConsiderado;
+      const criterioPesoFrete: WeightSourceType = semPesoBling
+        ? 'padrao'
+        : pesoVolumetricoKg > pesoFisicoBase
+        ? 'volumetrico'
+        : 'fisico';
 
       items.push({
         id: `ml-${index}-${row.skuNormalizado || 'SEM-SKU'}`,
@@ -1827,11 +1965,13 @@ export function mergeMarketplaceWithBling(params: {
         estoqueFisico: bling ? bling.estoqueFisico : 0,
         pesoBruto: pesoFisicoBase,
         pesoFisicoPlanilha: pesoFisicoPlanilha > 0 ? pesoFisicoPlanilha : undefined,
+        pesoFisicoOrigem,
         alturaCm: row.alturaCm,
         larguraCm: row.larguraCm,
         profundidadeCm: row.profundidadeCm,
         pesoVolumetricoKg: pesoVolumetricoKg > 0 ? pesoVolumetricoKg : undefined,
         pesoCalculoUsado,
+        criterioPesoFrete,
         semPesoBling,
         statusCruzamento,
         tarifaPlanilhaPercent: row.tarifaPlanilhaPercent,
@@ -2275,7 +2415,7 @@ export function generateMLSampleWorkbook(): XLSX.WorkBook {
       tarifa: '-', // fallback para Clássico configurado
       altura: 18,
       largura: 12,
-      profundidade: 6, // vol = 0.216 kg <= 2 -> usa peso físico Bling (0.250 kg)
+      profundidade: 6, // vol = 0.216 kg < 0.250 kg físico Bling -> usa físico (0.250 kg)
       pesoFisico: 0.25,
     }),
     makeMLRow({
@@ -2289,7 +2429,7 @@ export function generateMLSampleWorkbook(): XLSX.WorkBook {
       tarifa: '14%', // tarifa explícita da planilha
       altura: 26,
       largura: 10,
-      profundidade: 10, // vol = 0.433 kg <= 2 -> usa físico Bling (0.650 kg)
+      profundidade: 10, // vol = 0.433 kg < 0.650 kg físico Bling -> usa físico (0.650 kg)
       pesoFisico: 0.65,
     }),
     makeMLRow({
@@ -2302,7 +2442,7 @@ export function generateMLSampleWorkbook(): XLSX.WorkBook {
       tarifa: 0, // zerado -> fallback para Premium configurado
       altura: 45,
       largura: 35,
-      profundidade: 20, // vol = 31500 / 6000 = 5.250 kg (> 2 kg e > 1.250 kg físico -> aplica 5.250 kg!)
+      profundidade: 20, // vol = 31500 / 6000 = 5.250 kg > 1.250 kg físico -> aplica volumétrico (5.250 kg)
       pesoFisico: 1.25,
     }),
     makeMLRow({
@@ -2314,7 +2454,7 @@ export function generateMLSampleWorkbook(): XLSX.WorkBook {
       tarifa: '-',
       altura: 20,
       largura: 15,
-      profundidade: 10, // vol = 0.500 kg <= 2 -> usa físico (0.420 kg)
+      profundidade: 10, // vol = 0.500 kg > 0.420 kg físico -> aplica volumétrico (0.500 kg, faixa 0,5 a 1 kg)
       pesoFisico: 0.42,
     }),
     makeMLRow({
@@ -2326,8 +2466,8 @@ export function generateMLSampleWorkbook(): XLSX.WorkBook {
       tarifa: 0.12, // decimal 0.12 -> 12%
       altura: 15,
       largura: 15,
-      profundidade: 10, // vol = 0.375 kg
-      pesoFisico: 0.35, // usado pois Bling não possui este SKU
+      profundidade: 10, // vol = 0.375 kg > 0.350 kg físico -> aplica volumétrico (0.375 kg)
+      pesoFisico: 0.35, // fallback físico pois Bling não possui este SKU
     }),
   ];
 
