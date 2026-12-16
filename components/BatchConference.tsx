@@ -1440,7 +1440,7 @@ export default function BatchConference({
           <div className="flex flex-wrap items-center gap-4">
             <div>
               <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                Simples Nacional (%)
+                Imposto (%)
               </label>
               <input
                 type="text"
@@ -1449,7 +1449,7 @@ export default function BatchConference({
                 onChange={(e) => {
                   const raw = e.target.value;
                   setTaxInput(raw);
-                  const parsed = Math.min(50, Math.max(0, parseBrazilianNumber(raw)));
+                  const parsed = Math.min(99.99, Math.max(0, parseBrazilianNumber(raw)));
                   setTaxPercent(parsed);
                 }}
                 onBlur={() => setTaxInput(String(taxPercent).replace('.', ','))}
