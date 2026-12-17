@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { AppSettings } from '../types';
-import { formatCurrency, normalizeSearchText } from '../lib/calculator';
+import { copyTextToClipboard, formatCurrency, normalizeSearchText } from '../lib/calculator';
 import {
   AuditedBatchItem,
   AuditBatchParams,
@@ -39,8 +39,10 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Download,
   FileSpreadsheet,
   FileText,
@@ -180,6 +182,7 @@ export default function BatchConference({
   // Feedback
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [successMsg, setSuccessMsg] = useState<string>('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Refs de arquivos
   const blingInputRef = useRef<HTMLInputElement>(null);
@@ -188,6 +191,27 @@ export default function BatchConference({
   const mlInputRef = useRef<HTMLInputElement>(null);
   const tiktokInputRef = useRef<HTMLInputElement>(null);
   const skipBlurCommitRef = useRef<Record<string, boolean>>({});
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyField = async (key: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1500);
+  };
 
   const showFeedbackSuccess = (msg: string) => {
     setErrorMsg('');
@@ -1983,9 +2007,32 @@ export default function BatchConference({
                         >
                           {/* SKU */}
                           <td className="py-3 pl-4 pr-3 align-middle whitespace-nowrap">
-                            <span className="text-xs font-mono font-bold text-slate-900">
-                              {item.sku}
-                            </span>
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="text-xs font-mono font-bold text-slate-900">
+                                {item.sku}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyField(`${item.id}-sku`, item.sku)}
+                                title={
+                                  copiedKey === `${item.id}-sku`
+                                    ? 'SKU copiado!'
+                                    : `Copiar SKU ${item.sku}`
+                                }
+                                aria-label={`Copiar SKU ${item.sku}`}
+                                className={`inline-flex items-center justify-center w-5 h-5 rounded transition-colors shrink-0 ${
+                                  copiedKey === `${item.id}-sku`
+                                    ? 'text-emerald-600 bg-emerald-50'
+                                    : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                                }`}
+                              >
+                                {copiedKey === `${item.id}-sku` ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
                             {item.emAtacado ? (
                               <span className="block text-[10px] font-semibold text-indigo-700 mt-0.5">
                                 Atacado (Menor)
@@ -1999,12 +2046,35 @@ export default function BatchConference({
 
                           {/* Título + Metadados Bling */}
                           <td className="py-3 px-3 align-middle max-w-[290px]">
-                            <p
-                              className="text-xs font-semibold text-slate-900 truncate"
-                              title={item.titulo}
-                            >
-                              {item.titulo}
-                            </p>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p
+                                className="text-xs font-semibold text-slate-900 truncate flex-1 min-w-0"
+                                title={item.titulo}
+                              >
+                                {item.titulo}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyField(`${item.id}-titulo`, item.titulo)}
+                                title={
+                                  copiedKey === `${item.id}-titulo`
+                                    ? 'Nome copiado!'
+                                    : 'Copiar nome do produto'
+                                }
+                                aria-label={`Copiar nome do produto ${item.titulo}`}
+                                className={`inline-flex items-center justify-center w-5 h-5 rounded transition-colors shrink-0 ${
+                                  copiedKey === `${item.id}-titulo`
+                                    ? 'text-emerald-600 bg-emerald-50'
+                                    : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                                }`}
+                              >
+                                {copiedKey === `${item.id}-titulo` ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-0.5 tabular-nums">
                               {missingBling ? (
                                 <span className="inline-flex items-center gap-1 font-semibold text-amber-800">

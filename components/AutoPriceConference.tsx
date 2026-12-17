@@ -2,6 +2,7 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import { AppSettings } from '../types';
 import {
+  copyTextToClipboard,
   formatCurrency,
   formatPercentage,
   normalizeSearchText,
@@ -26,8 +27,10 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Download,
   FileSpreadsheet,
   FileText,
@@ -219,11 +222,33 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
     currentPrice: '',
   });
 
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rawItemsRef = useRef<AutoPriceRawItem[]>(rawItems);
   useEffect(() => {
     rawItemsRef.current = rawItems;
   }, [rawItems]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyField = async (key: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1500);
+  };
 
   const channelMinMarginMap = useMemo<Partial<Record<AutoPriceChannel, number>>>(
     () => ({
@@ -1401,13 +1426,57 @@ export default function AutoPriceConference({ settings }: AutoPriceConferencePro
                                 <span className="text-[11px] font-mono text-slate-500">
                                   · {item.sku}
                                 </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyField(`${item.id}-sku`, item.sku)}
+                                  title={
+                                    copiedKey === `${item.id}-sku`
+                                      ? 'SKU copiado!'
+                                      : `Copiar SKU ${item.sku}`
+                                  }
+                                  aria-label={`Copiar SKU ${item.sku}`}
+                                  className={`inline-flex items-center justify-center w-5 h-5 rounded transition-colors shrink-0 ${
+                                    copiedKey === `${item.id}-sku`
+                                      ? 'text-emerald-600 bg-emerald-50'
+                                      : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                                  }`}
+                                >
+                                  {copiedKey === `${item.id}-sku` ? (
+                                    <Check className="w-3 h-3" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                </button>
                               </div>
-                              <p
-                                className="text-xs text-slate-700 truncate mt-0.5"
-                                title={item.title}
-                              >
-                                {item.title}
-                              </p>
+                              <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                                <p
+                                  className="text-xs text-slate-700 truncate flex-1 min-w-0"
+                                  title={item.title}
+                                >
+                                  {item.title}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyField(`${item.id}-title`, item.title)}
+                                  title={
+                                    copiedKey === `${item.id}-title`
+                                      ? 'Nome copiado!'
+                                      : 'Copiar nome do produto'
+                                  }
+                                  aria-label={`Copiar nome do produto ${item.title}`}
+                                  className={`inline-flex items-center justify-center w-5 h-5 rounded transition-colors shrink-0 ${
+                                    copiedKey === `${item.id}-title`
+                                      ? 'text-emerald-600 bg-emerald-50'
+                                      : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                                  }`}
+                                >
+                                  {copiedKey === `${item.id}-title` ? (
+                                    <Check className="w-3 h-3" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </div>
                               <div className="mt-1 flex items-center gap-1.5">
                                 <span className="text-[10px] font-semibold uppercase text-slate-400">
                                   ID Canal:
